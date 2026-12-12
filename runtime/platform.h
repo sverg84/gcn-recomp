@@ -55,6 +55,10 @@ bool plat_thread_sched(long tid, uint64_t* run_ns, uint64_t* wait_ns, int* cpu);
 // ---- time ----
 // Seconds to add to UTC to get local wall-clock time, including any DST in effect.
 long plat_utc_offset_seconds();
+// Sleep about `ns` nanoseconds, to within a fraction of a millisecond. The clock's pacer
+// sleeps in steps far below a millisecond, and Windows' std::this_thread::sleep_for rounds
+// up to whole milliseconds on a coarse timer tick, which overslept it into catch-up jumps.
+void plat_sleep_ns(int64_t ns);
 
 // ---- files ----
 bool plat_readable(const char* path);

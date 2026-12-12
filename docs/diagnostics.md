@@ -81,7 +81,7 @@ that a run recorded with it on replays only with it on.
 
 `GCN_INPUT="frame:BUTTON:duration,..."` presses buttons at given submitted-frame counts; `+`
 joins buttons (`A+B`), and `SL SR SU SD` push the control stick all the way, or as far as a
-number after them says (`SR19`, 19 of 127). Presses are counted in
+number after them says (`SR19`, 19 of 127); `CL CR CU CD` do the same for the C-stick. Presses are counted in
 submitted frames, not wall-clock: display copies the guest has issued. For most games that
 is one per presented frame, but a game that renders its frame in parts (graphics.md, "Frames
 rendered in parts") issues several, so its count runs several times ahead of the frame

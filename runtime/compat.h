@@ -53,8 +53,22 @@ static inline uint32_t GCN_CLZ32(uint32_t v) { return v ? (uint32_t)__builtin_cl
 /* Guest context switches: setjmp at an OSSaveContext call site, longjmp to resume it. POSIX
    setjmp/longjmp save and restore the signal mask, a syscall per switch, so the mask-free
    _setjmp/_longjmp are used there. Windows' pair never touches a signal mask, and its CRT
-   has no _longjmp. Expand where <setjmp.h> is included. */
-#if defined(_WIN32)
+   has no _longjmp. Expand where <setjmp.h> is included.
+   On Windows x64 the CRT's longjmp does not just restore registers: setjmp records the frame
+   and longjmp unwinds every frame in between through SEH (RtlUnwindEx), which costs far more
+   than the switch itself in deeply nested recompiled code. The CRT skips the unwind when the
+   recorded frame is null, and still restores every nonvolatile register (XMM6-15 included),
+   as _longjmp does elsewhere. Clang always passes the real frame to a plain _setjmp(buf), so
+   the CRT entry is called by its symbol with a null frame. (Clang's __builtin_setjmp pair
+   does not restore the XMM registers and broke resumes.) */
+#if defined(_WIN32) && defined(_M_X64) && defined(__clang__)
+#ifdef __cplusplus
+extern "C"
+#endif
+__attribute__((returns_twice)) int gcn_crt_setjmp(void* buf, void* frame) __asm__("_setjmp");
+#define GCN_SETJMP(b) gcn_crt_setjmp((b), 0)
+#define GCN_LONGJMP(b, v) longjmp(b, v)
+#elif defined(_WIN32)
 #define GCN_SETJMP(b) setjmp(b)
 #define GCN_LONGJMP(b, v) longjmp(b, v)
 #else

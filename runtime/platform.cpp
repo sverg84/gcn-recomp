@@ -347,6 +347,26 @@ bool plat_read_at(PlatFile* f, uint64_t offset, void* dst, uint32_t len) {
 // ===========================================================================
 // Shared
 // ===========================================================================
+void plat_sleep_ns(int64_t ns) {
+    if (ns <= 0) return;
+#if defined(_WIN32)
+    // A high-resolution waitable timer (Windows 10 1803 and later) wakes within a fraction
+    // of a millisecond without raising the process's timer resolution. One per thread.
+    thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                       TIMER_ALL_ACCESS);
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(ns / 100);  // relative, in 100 ns units
+        if (due.QuadPart == 0) due.QuadPart = -1;
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, INFINITE);
+            return;
+        }
+    }
+#endif
+    std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+}
+
 static long current_tid() {
 #if defined(_WIN32)
     return (long)GetCurrentThreadId();

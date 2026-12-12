@@ -8,7 +8,8 @@
 
 // Parses "frame:BUTTON[+BUTTON]:duration,..." where frame is the presented-frame
 // count at which to press, e.g. "900:START:10,1200:A:10".
-// Buttons: A B X Y Z L R START UP DOWN LEFT RIGHT; stick: SL SR SU SD.
+// Buttons: A B X Y Z L R START UP DOWN LEFT RIGHT; stick: SL SR SU SD; C-stick: CL CR CU CD
+// (each takes an optional amount out of 127, e.g. SR19).
 // GCN_INPUT_LOG=1 logs each press as it fires.
 //
 // `spec` null or empty falls back to the GCN_INPUT environment variable, which an
