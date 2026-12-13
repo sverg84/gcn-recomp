@@ -77,6 +77,14 @@ are the game's own: a hook steering the simulation by something a replay does no
 reproduce (the render thread's progress, say), or a diagnostic that reads a pose itself, so
 that a run recorded with it on replays only with it on.
 
+The same applies to a game's controls on the desktop beyond the pad (`runtime/desktop_input.h`): mouse look, a
+modern controller's own layout. The frontend calls the game's hook with the keyboard, the first controller and
+the mouse's motion since the last call, and the game sums what it wants, but the game must take it on the guest
+thread through `input_pose`, under a kind of its own. A pad the hook changes is logged like any other. Anything
+the hook leaves in its own variables for the guest to read directly, without `input_pose`, is not in the log, and
+a replay of that run parts from its recording as soon as it matters. Logs record the pad the guest polled and the
+poses it read, so a replay works without a mouse and in the harness.
+
 ## Scripted input
 
 `GCN_INPUT="frame:BUTTON:duration,..."` presses buttons at given submitted-frame counts; `+`

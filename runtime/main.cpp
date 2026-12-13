@@ -5,6 +5,7 @@
 #include "input_script.h"
 #include "input_log.h"
 #include "input_map.h"
+#include "desktop_input.h"
 #include "gx/render_gl.h"
 #include "gx/gl.h"
 #include "hw/pad.h"
@@ -154,6 +155,62 @@ static uint8_t axis_to_u8(int v, bool invert) {
     return (uint8_t)std::clamp(r, 0, 255);
 }
 
+// The mouse since the game's hook last saw it (desktop_input.h), summed from the window's events.
+static float g_mouse_dx, g_mouse_dy;
+static int g_wheel;
+
+// The game's device hook, if it installed one, with what the frontend read; and the mouse captured or let go as
+// the game asks, while the window has the focus.
+static void desktop_input_hook(const uint8_t* keys, PadState& p) {
+    desktop::Input in;
+    in.focused = SDL_GetKeyboardFocus() != nullptr;
+    const bool capture = desktop::mouse_capture_wanted() && in.focused;
+    if (capture != (SDL_GetRelativeMouseMode() == SDL_TRUE)) SDL_SetRelativeMouseMode(capture ? SDL_TRUE : SDL_FALSE);
+    const desktop::InputHook hook = desktop::input_hook();
+    if (hook) {
+        int nkeys = 0;
+        SDL_GetKeyboardState(&nkeys);
+        in.keys = keys;
+        in.key_count = nkeys;
+        in.mouse_dx = g_mouse_dx;
+        in.mouse_dy = g_mouse_dy;
+        in.wheel = g_wheel;
+        // SDL's button masks are desktop::Input's: left, middle, right, X1, X2 in bits 0-4.
+        in.mouse_buttons = SDL_GetMouseState(nullptr, nullptr) & 0x1F;
+        in.mouse_captured = capture;
+        if (g_ctrl) {
+            using G = vr::Gamepad;
+            in.has_gamepad = true;
+            auto b = [&](SDL_GameControllerButton btn) { return SDL_GameControllerGetButton(g_ctrl, btn) != 0; };
+            auto ax = [&](SDL_GameControllerAxis a) { return std::max(-1.0f, SDL_GameControllerGetAxis(g_ctrl, a) / 32767.0f); };
+            G& g = in.gamepad;
+            if (b(SDL_CONTROLLER_BUTTON_A)) g.buttons |= G::South;
+            if (b(SDL_CONTROLLER_BUTTON_B)) g.buttons |= G::East;
+            if (b(SDL_CONTROLLER_BUTTON_X)) g.buttons |= G::West;
+            if (b(SDL_CONTROLLER_BUTTON_Y)) g.buttons |= G::North;
+            if (b(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) g.buttons |= G::LeftShoulder;
+            if (b(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) g.buttons |= G::RightShoulder;
+            if (b(SDL_CONTROLLER_BUTTON_LEFTSTICK)) g.buttons |= G::LeftStick;
+            if (b(SDL_CONTROLLER_BUTTON_RIGHTSTICK)) g.buttons |= G::RightStick;
+            if (b(SDL_CONTROLLER_BUTTON_DPAD_UP)) g.buttons |= G::Up;
+            if (b(SDL_CONTROLLER_BUTTON_DPAD_DOWN)) g.buttons |= G::Down;
+            if (b(SDL_CONTROLLER_BUTTON_DPAD_LEFT)) g.buttons |= G::Left;
+            if (b(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) g.buttons |= G::Right;
+            if (b(SDL_CONTROLLER_BUTTON_START)) g.buttons |= G::Start;
+            if (b(SDL_CONTROLLER_BUTTON_BACK)) g.buttons |= G::Select;
+            g.lx = ax(SDL_CONTROLLER_AXIS_LEFTX);
+            g.ly = -ax(SDL_CONTROLLER_AXIS_LEFTY);
+            g.rx = ax(SDL_CONTROLLER_AXIS_RIGHTX);
+            g.ry = -ax(SDL_CONTROLLER_AXIS_RIGHTY);
+            g.lt = ax(SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+            g.rt = ax(SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+        }
+        hook(in, p);
+    }
+    g_mouse_dx = g_mouse_dy = 0.0f;
+    g_wheel = 0;
+}
+
 // The keyboard, the first game controller and controls.txt, merged into `p`: buttons are
 // added, and a stick or trigger is taken over only while it is pushed, so that they can
 // share the pad with a headset's controllers (xr_desktop.cpp).
@@ -204,6 +261,7 @@ static void merge_desktop_pad(PadState& p) {
         if (rt > 1000) { p.trig_r = std::max(p.trig_r, (uint8_t)(rt * 255 / 32767)); if (rt > 30000) p.buttons |= PAD_R; }
     }
     input_map_apply(p);
+    desktop_input_hook(k, p);
     // The pad's rumble motor on the gamepad, renewed while it runs.
     static bool rumbling = false;
     const bool motor = pad_motor(0);
@@ -250,6 +308,12 @@ static bool pump_events() {
     bool running = true;
     while (SDL_PollEvent(&e)) {
         input_map_event(e);
+        if (e.type == SDL_MOUSEMOTION) {
+            g_mouse_dx += (float)e.motion.xrel;
+            g_mouse_dy += (float)e.motion.yrel;
+        } else if (e.type == SDL_MOUSEWHEEL) {
+            g_wheel += e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+        }
         if (e.type == SDL_QUIT) running = false;
         // A device controls.txt binds is the file's alone.
         else if (e.type == SDL_CONTROLLERDEVICEADDED && !g_ctrl && !input_map_binds_index(e.cdevice.which))
