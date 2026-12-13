@@ -1,6 +1,15 @@
-// High-level emulation of the AX audio ucode (the "old" 2001 GameCube variant):
-// processes the command lists the AX library sends, mixes voices from ARAM and
-// writes the final 5ms stereo block that the AI DMA plays.
+// High-level emulation of the GameCube AX audio ucode: processes the command lists the AX
+// library sends, mixes voices from ARAM and writes the final 5ms stereo block that the AI
+// DMA plays.
+//
+// Two generations of the ucode differ in the voice parameter block. The first (2001) packs
+// the mixer control into a few bits: main L/R always on, bit0 AuxA, bit1 AuxB, bit2
+// surround, bit3 ramps, bit4 Dolby Pro Logic II. The later ones give every bus its own bit
+// (see mixer_newer) and add a one-pole low-pass filter after the ADPCM loop info. Reading a
+// later ucode's mixer control the old way turns its main L/R bits into AuxA/AuxB sends at
+// whatever volumes the unused aux fields hold, so the effect return comes back many times
+// too loud. The later layout is chosen only for ucodes known to use it (the same set
+// Dolphin's HLE treats as newer than the first); anything unrecognised keeps the old one.
 #include "../runtime.h"
 #include "ax.h"
 #include <algorithm>
@@ -28,8 +37,12 @@ enum {
     PB_COEFS = 63, PB_GAIN = 79, PB_PRED_SCALE = 80, PB_YN1 = 81, PB_YN2 = 82,
     PB_RATIO_HI = 83, PB_RATIO_LO = 84, PB_FRAC = 85, PB_LAST = 86,
     PB_LOOP_PRED_SCALE = 90, PB_LOOP_YN1 = 91, PB_LOOP_YN2 = 92,
-    PB_WORDS = 93,
+    PB_LPF_ON = 93, PB_LPF_YN1 = 94, PB_LPF_A0 = 95, PB_LPF_B0 = 96,  // later ucodes only
+    PB_WORDS = 97,
 };
+
+bool g_newer;  // later ucode generation: per-bus mixer control and the low-pass filter
+int pb_words() { return g_newer ? PB_WORDS : PB_LPF_ON; }
 
 struct PB {
     uint16_t w[PB_WORDS];
@@ -38,10 +51,11 @@ struct PB {
 };
 
 void read_pb(uint32_t addr, PB& pb) {
-    for (int i = 0; i < PB_WORDS; i++) pb.w[i] = mem_r16(addr + 2 * i);
+    for (int i = 0; i < pb_words(); i++) pb.w[i] = mem_r16(addr + 2 * i);
+    if (!g_newer) pb.w[PB_LPF_ON] = 0;
 }
 void write_pb(uint32_t addr, const PB& pb) {
-    for (int i = 0; i < PB_WORDS; i++) mem_w16(addr + 2 * i, pb.w[i]);
+    for (int i = 0; i < pb_words(); i++) mem_w16(addr + 2 * i, pb.w[i]);
 }
 
 inline uint8_t aram_byte(uint32_t a) { return g_aram[a & (ARAM_SIZE - 1)]; }
@@ -126,6 +140,24 @@ void mix_add(int32_t* out, const int16_t* in, int n, PB& pb, int vol_idx, bool r
     pb.w[vol_idx] = vol;
 }
 
+// Later ucodes' mixer control: one enable bit per bus, ramps per group. Bit 0x4000 (said to
+// select Pro Logic II input for AuxB surround) is not modelled.
+void mixer_newer(PB& pb, int offset, const int16_t* samples) {
+    const uint16_t mc = pb.w[PB_MIXER_CONTROL];
+    const bool main_ramp = mc & 0x8, auxa_ramp = mc & 0x40, auxb_ramp = mc & 0x800;
+    struct Bus { uint16_t bit; int32_t* out; int vol; bool ramp; };
+    const Bus buses[] = {
+        {0x0001, g_left, PB_MIXER + 0, main_ramp},     {0x0002, g_right, PB_MIXER + 2, main_ramp},
+        {0x0004, g_surround, PB_MIXER + 14, main_ramp},
+        {0x0010, g_auxa_l, PB_MIXER + 4, auxa_ramp},   {0x0020, g_auxa_r, PB_MIXER + 6, auxa_ramp},
+        {0x0080, g_auxa_s, PB_MIXER + 16, (mc & 0x100) != 0},
+        {0x0200, g_auxb_l, PB_MIXER + 8, auxb_ramp},   {0x0400, g_auxb_r, PB_MIXER + 10, auxb_ramp},
+        {0x1000, g_auxb_s, PB_MIXER + 12, (mc & 0x2000) != 0},
+    };
+    for (const Bus& b : buses)
+        if (mc & b.bit) mix_add(b.out + offset, samples, SPMS, pb, b.vol, b.ramp);
+}
+
 extern int g_stat_voices;
 void process_voice(PB& pb, int offset) {
     if (!pb.w[PB_RUNNING]) return;
@@ -155,6 +187,18 @@ void process_voice(PB& pb, int offset) {
         uint16_t v = pb.w[PB_VOL];
         samples[i] = (int16_t)std::clamp(((int32_t)samples[i] * v) >> 15, -32767, 32767);
         pb.w[PB_VOL] = (uint16_t)(v + (int16_t)pb.w[PB_VOL_DELTA]);
+    }
+    if (g_newer) {
+        if (pb.w[PB_LPF_ON]) {  // y = (a0*x + b0*y[-1]) >> 15
+            int32_t a0 = pb.w[PB_LPF_A0], b0 = (int16_t)pb.w[PB_LPF_B0], y = (int16_t)pb.w[PB_LPF_YN1];
+            for (int i = 0; i < SPMS; i++) {
+                y = std::clamp((int32_t)(((int64_t)a0 * samples[i] + (int64_t)b0 * y) >> 15), -32767, 32767);
+                samples[i] = (int16_t)y;
+            }
+            pb.w[PB_LPF_YN1] = (uint16_t)y;
+        }
+        mixer_newer(pb, offset, samples);
+        return;
     }
     // Old (2001) ucode mixer control: main L/R always; bit0 AuxA, bit1 AuxB,
     // bit2 surround, bit3 volume ramps. Bit4 selects Dolby Pro Logic II mixing, where
@@ -274,7 +318,13 @@ void output(uint32_t surround_addr, uint32_t lr_addr) {
 
 }  // namespace
 
-void ax_init() {}
+void ax_init(uint32_t ucode_hash) {
+    switch (ucode_hash) {
+    case 0x3AD3B7AC: case 0x3DAF59B9: case 0x07F88145: case 0xE2136399: g_newer = true; break;
+    default: g_newer = false; break;  // the first ucode (4E8A8B21) and anything unrecognised
+    }
+    LOG(LOG_DSP, "AX ucode %08X: %s parameter blocks", ucode_hash, g_newer ? "later (per-bus mixer control, low-pass filter)" : "first-generation");
+}
 
 void ax_process_cmdlist(uint32_t addr, uint16_t size) {
     uint32_t pb_addr = 0;
