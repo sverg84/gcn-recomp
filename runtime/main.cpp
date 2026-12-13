@@ -219,7 +219,32 @@ static void update_pad() {
     pad_set_state(0, p);
 }
 
-// The window's events. False once the user has asked to quit.
+// The window's first size and place: the largest 4:3 picture that fits, with its frame,
+// in the usable part of the display it opens on (the taskbar or dock left clear), less a
+// margin. A fixed size in pixels is too small on a dense display, and one in points can
+// be taller than a scaled display, which puts the bottom of the picture off the screen.
+static void fit_window_to_display(SDL_Window* win) {
+    int disp = SDL_GetWindowDisplayIndex(win);
+    SDL_Rect ub;
+    if (disp < 0 || SDL_GetDisplayUsableBounds(disp, &ub) != 0) return;
+    int top = 0, left = 0, bottom = 0, right = 0;
+    SDL_GetWindowBordersSize(win, &top, &left, &bottom, &right);
+    const int avail_w = ub.w - left - right, avail_h = ub.h - top - bottom;
+    int h = avail_h * 9 / 10, w = h * 4 / 3;
+    if (w > avail_w * 9 / 10) { w = avail_w * 9 / 10; h = w * 3 / 4; }
+    if (w < 320 || h < 240) return;
+    SDL_SetWindowSize(win, w, h);
+    SDL_SetWindowPosition(win, ub.x + left + (avail_w - w) / 2, ub.y + top + (avail_h - h) / 2);
+}
+
+// Borderless fullscreen on the window's display; the picture keeps its 4:3 shape inside it.
+static void toggle_fullscreen(SDL_Window* win) {
+    if (!win) return;
+    const bool on = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN_DESKTOP;
+    SDL_SetWindowFullscreen(win, on ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+}
+
+// The window's events. False once the user has asked to quit. F11 switches fullscreen.
 static bool pump_events() {
     SDL_Event e;
     bool running = true;
@@ -230,6 +255,8 @@ static bool pump_events() {
         else if (e.type == SDL_CONTROLLERDEVICEADDED && !g_ctrl && !input_map_binds_index(e.cdevice.which))
             g_ctrl = SDL_GameControllerOpen(e.cdevice.which);
         else if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) running = false;
+        else if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.scancode == SDL_SCANCODE_F11)
+            toggle_fullscreen(SDL_GetWindowFromID(e.key.windowID));
     }
     return running;
 }
@@ -249,6 +276,7 @@ int main(int argc, char** argv) {
     if (iso_default.empty()) iso_default = plat_find_file("rom", ".ciso");
     const char* iso = iso_default.c_str();
     bool headless = false, hidden = false, input_log = true, first_person = false, fast = false, vr = false;
+    bool fullscreen = false;
     std::string input_log_dir, replay_dir;
     // --record=<file>[ --record-size=WxH]: a movie of the window with the game's audio (record.h).
     const char* record_to = nullptr;
@@ -280,6 +308,7 @@ int main(int argc, char** argv) {
         else if (!strncmp(argv[i], "--record-size=", 14)) sscanf(argv[i] + 14, "%dx%d", &record_w, &record_h);
         else if (!strcmp(argv[i], "--headless")) headless = true;
         else if (!strcmp(argv[i], "--hidden")) hidden = true;
+        else if (!strcmp(argv[i], "--fullscreen")) fullscreen = true;
         else if (!strcmp(argv[i], "--fast")) fast = true;
         else if (!strcmp(argv[i], "--cull-swap")) gx::g_cull_swap = true;
         else if (!strncmp(argv[i], "--scale=", 8)) scale = atoi(argv[i] + 8);
@@ -349,6 +378,11 @@ int main(int argc, char** argv) {
     // Joysticks are read without the window's focus: in --vr the headset has it, and a
     // wheel or pedals have no reason to stop when another window is clicked.
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#ifdef _WIN32
+    // Without this, Windows treats the window as 96 dpi and stretches it by the display's
+    // scale: the picture is blurred, and the window is sized for a display it is not on.
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+#endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_HAPTIC) != 0) fatal("SDL_Init: %s", SDL_GetError());
     input_map_load(controls);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
@@ -358,8 +392,11 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_Window* win = SDL_CreateWindow(GCN_APP_LABEL, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        1280, 960, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
-                                       (hidden ? SDL_WINDOW_HIDDEN : 0));
+                                       SDL_WINDOW_HIDDEN);
     if (!win) fatal("SDL_CreateWindow: %s", SDL_GetError());
+    fit_window_to_display(win);
+    if (fullscreen) SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    if (!hidden) SDL_ShowWindow(win);
     // Ask for the newest core profile first: the renderer needs only GCN_GL_MAJOR.MINOR, but an
     // OpenXR runtime may want more of the context it shares (Meta's wants 4.0), and drivers
     // hand back exactly the version asked for.
