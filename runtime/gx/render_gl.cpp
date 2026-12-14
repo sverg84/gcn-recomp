@@ -4981,6 +4981,8 @@ static void panel_hide(const Batch& b) {
 // (PixelState::view_space), in a depth band the game says stays with the camera
 // (render_set_redraw_fixed_band), or one the game's filter names (render_set_redraw_filter).
 static bool g_redraw_on = false;
+static bool g_pairs_on = false;               // render_set_redraw_pairs
+static float g_pairs_t = 1.0f;                // the t render_redraw_camera was last asked for
 static float g_redraw_fixed_band = 0.0f;
 static float g_redraw_background_band = 0.0f;
 static RedrawFilter g_redraw_filter = nullptr;
@@ -5282,6 +5284,7 @@ static void mat_to_quat(const float* m, float q[4]) {
 bool render_redraw_camera(float t, float view[16]) {
     static const float I[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     memcpy(view, I, sizeof(I));
+    g_pairs_t = std::clamp(t, 0.0f, 1.0f);
     if (!g_cam_ok) return false;
     t = std::clamp(t, 0.0f, 1.0f);
     const float s = 1.0f - t;   // how far back towards the camera before
@@ -5314,6 +5317,748 @@ bool render_redraw_camera(float t, float view[16]) {
 }
 
 bool render_redraw_camera_known() { return g_cam_ok; }
+
+// ---------------------------------------------------------------------------
+// Display-rate redraw, pairs (render_set_redraw_pairs). Beyond the camera, a draw paired
+// with the same draw in the frame before is drawn between its two poses: the camera's move
+// alone carries the rest. See "Display-rate redraw" in docs/graphics.md.
+//
+// Pairs are made by keys that never use the matrix (pairs_match): a material key (the pixel
+// pipeline's state, the depth band, the textures by content, the active TEV stages) with the
+// index and vertex counts and a hash of the model-space positions (strict), then without the
+// hash (geo), then the material key alone (mat), each only where it is unique in both frames.
+// Identical draws sharing a strict key are settled by placement or not at all, never by draw
+// order. Only strict pairs are moved: one matrix (rigid), or each matrix of a palette
+// (skinned). Before one is, a guard that sees only the frames so far holds any pair whose
+// motion over the last frame is large and breaks from the motion before it (pairs_guard).
+// Everything else is drawn as the game drew it, under the redraw's camera.
+
+enum : uint8_t { PL_NONE, PL_STRICT, PL_GEO, PL_MAT, PL_EXACT, PL_NEAR, PL_AMB };
+enum : uint8_t { PC_OFF, PC_NONE, PC_AMB, PC_STILL, PC_CAMERA, PC_RIGID, PC_SKINNED, PC_SHAPE };
+enum : uint8_t { PG_UNTESTED, PG_SMALL, PG_STEADY, PG_CONSISTENT, PG_SWAP, PG_JUMP, PG_NO_T2, PG_NO_CAMERA, PG_NO_POSE, PG_BACKGROUND };
+
+// One draw command of a frame, as the pairing sees it.
+struct PairRec {
+    uint64_t strict = 0, geo = 0, mat = 0, mhash = 0;
+    uint32_t flags = 0;              // Batch::pair_flags
+    uint32_t mtx = 0, vfirst = 0, vcount = 0, count = 0;
+    float cen[3] = {}, vb[6] = {};
+    float proj[6] = {}, vp[6] = {};
+    int32_t prev = -1;               // its pair's cmd in the frame before
+    uint8_t level = PL_NONE, cls = PC_OFF, guard = PG_UNTESTED;
+    uint8_t ortho = 0, moved = 0, transparent = 0;
+    bool has_vec = false, interp = false;
+    float vec[3] = {}, lim = 0.0f, jump = 0.0f;
+};
+struct PairFrame {
+    bool valid = false;
+    uint32_t frame = 0;
+    bool cam = false;                // its camera's move from the frame before is known
+    float D[12] = {};
+    std::vector<PairRec> recs;       // per cmd
+    std::vector<float> pos;          // view-space positions, three a vertex
+    std::vector<float> mtxs, pal;
+    std::vector<uint32_t> vtx_pal;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> by_strict;
+};
+static PairFrame g_pf[3];            // the last frame, the one before, the one before that
+// The last frame's moves: per moved cmd, its poses (one, or one per palette matrix), and
+// per vertex which pose (skinned).
+struct PairPose { float from[12], to[12], to_inv[12]; bool linear; };
+struct PairMove { uint32_t cmd, first_pose, n_pose, first_sel; };
+static std::vector<PairMove> g_pair_moves;
+static std::vector<PairPose> g_pair_poses;
+static std::vector<uint16_t> g_pair_sel;
+static std::vector<uint32_t> g_pair_dirty;   // cmds whose vertex-buffer positions are not the batch's own
+static uint32_t g_pair_stats[16];
+
+void render_set_redraw_pairs(bool on) { g_pairs_on = on; }
+
+static inline uint64_t pair_fnv(uint64_t h, uint64_t v) { return (h ^ v) * 1099511628211ull; }
+
+// The material key: what the pixel pipeline does with the draw, where it is layered, and what
+// it samples.
+static uint64_t pair_mat_key(const Batch& b, const Cmd& c) {
+    const PixelState& st = b.states[c.state];
+    const uint32_t* bp = st.bp;
+    uint64_t h = 1469598103934665603ull;
+    h = pair_fnv(h, c.prim);
+    h = pair_fnv(h, bp[0x40]);
+    h = pair_fnv(h, bp[0x41]);
+    h = pair_fnv(h, bp[0x43]);
+    h = pair_fnv(h, bp[0xF3]);
+    h = pair_fnv(h, bp[0x00]);
+    h = pair_fnv(h, st.num_texgens);
+    h = pair_fnv(h, st.num_colors);
+    h = pair_fnv(h, (uint64_t)(int64_t)(int)st.proj[6]);
+    h = pair_fnv(h, st.view_space);
+    const float hi = std::min(st.viewport[5], 16777215.0f) / 16777215.0f;
+    const float lo = hi - fabsf(st.viewport[2]) / 16777215.0f;
+    h = pair_fnv(h, (uint64_t)llroundf(lo * 1e4f));
+    h = pair_fnv(h, (uint64_t)llroundf(hi * 1e4f));
+    for (int i = 0; i < 8; i++) {
+        if (!st.tex_id[i]) continue;
+        h = pair_fnv(h, 0x100 + i);
+        // A copy of the EFB by its format alone: its contents are this frame's.
+        h = pair_fnv(h, st.tex_is_efb[i] ? 0xEFB0000000000000ull + st.tex_efb_fmt[i] : render_texture_hash(st.tex_id[i]));
+    }
+    // The TEV, its active stages only: registers of stages past the last are left over from
+    // earlier draws.
+    uint64_t t = 1469598103934665603ull;
+    const uint32_t gm = bp[0x00], ntev = ((gm >> 10) & 0xF) + 1, nind = (gm >> 16) & 7;
+    t = pair_fnv(t, gm & ~(3u << 14));
+    for (uint32_t i = 0; i < ntev; i++) {
+        t = pair_fnv(t, bp[0xC0 + 2 * i]);
+        t = pair_fnv(t, bp[0xC1 + 2 * i]);
+        t = pair_fnv(t, bp[0x10 + i]);
+    }
+    for (uint32_t i = 0; i < (ntev + 1) / 2; i++) {
+        t = pair_fnv(t, bp[0x28 + i]);
+        t = pair_fnv(t, bp[0xF6 + i]);
+    }
+    for (uint32_t i = 0; i < 8; i++) t = pair_fnv(t, bp[0xF6 + i] & 0xF);
+    t = pair_fnv(t, bp[0xF3]);
+    t = pair_fnv(t, bp[0xF4]);
+    if (nind) {
+        t = pair_fnv(t, bp[0x25]);
+        t = pair_fnv(t, bp[0x26]);
+        t = pair_fnv(t, bp[0x27]);
+    }
+    return pair_fnv(h, t);
+}
+
+static bool pair_transparent(const PixelState& st) {
+    const uint32_t bm = st.bp[0x41];
+    const uint32_t on = bm & 1, src = (bm >> 8) & 7, dst = (bm >> 5) & 7, zupd = (st.bp[0x40] >> 4) & 1;
+    return on && (dst == 1 || (!zupd && !(src == 1 && dst == 0)));
+}
+
+static void pair_xform(const float* m, const float* v, float* out) {
+    for (int r = 0; r < 3; r++) out[r] = m[r * 4] * v[0] + m[r * 4 + 1] * v[1] + m[r * 4 + 2] * v[2] + m[r * 4 + 3];
+}
+static void pair_rotate(const float* m, const float* v, float* out) {
+    for (int r = 0; r < 3; r++) out[r] = m[r * 4] * v[0] + m[r * 4 + 1] * v[1] + m[r * 4 + 2] * v[2];
+}
+static float pair_dist(const float* a, const float* b) {
+    const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+// A view-space point to EFB pixels through the draw's projection and viewport; false behind
+// the camera.
+static bool pair_project(const PairRec& r, const float* v, float out[2]) {
+    const float* p = r.proj;
+    float x, y;
+    if (!r.ortho) {
+        const float w = -v[2];
+        if (w <= 1e-4f) return false;
+        x = (p[0] * v[0] + p[1] * v[2]) / w;
+        y = (p[2] * v[1] + p[3] * v[2]) / w;
+    } else {
+        x = p[0] * v[0] + p[1];
+        y = p[2] * v[1] + p[3];
+    }
+    out[0] = r.vp[3] + r.vp[0] * x;
+    out[1] = r.vp[4] + r.vp[1] * y;
+    return true;
+}
+
+// The upper median, as the measurement took it.
+static float pair_median(std::vector<float>& xs) {
+    if (xs.empty()) return 0.0f;
+    std::nth_element(xs.begin(), xs.begin() + xs.size() / 2, xs.end());
+    return xs[xs.size() / 2];
+}
+
+// EFB pixels per unit of view space at the vertices' depth (a sample of sixteen).
+static float pair_px_per_unit(const PairRec& r, const float* pos, uint32_t n) {
+    std::vector<float> sc;
+    const uint32_t step = std::max(1u, n / 16);
+    for (uint32_t k = 0; k < n; k += step) {
+        const float* v = pos + 3 * k;
+        float a[2], b[2];
+        if (!pair_project(r, v, a)) continue;
+        for (int e = 0; e < 2; e++) {
+            float w[3] = {v[0], v[1], v[2]};
+            w[e] += 0.01f;
+            if (pair_project(r, w, b)) sc.push_back(sqrtf((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1])) / 0.01f);
+        }
+    }
+    return pair_median(sc);
+}
+
+// Where a draw of frame `k` (0 the last, 1 the one before, 2 the one before that) stands, in the
+// last frame's view space: its view-space centroid brought forward by the camera's moves, or as
+// it is for what stays with the camera. False where a move is not known.
+static bool pair_place(const PairRec& r, int k, float out[3]) {
+    memcpy(out, r.cen, sizeof(r.cen));
+    if (r.moved != 1 || k == 0) return true;
+    if (!g_pf[0].cam) return false;
+    float tmp[3];
+    if (k == 2) {
+        if (!g_pf[1].cam) return false;
+        pair_xform(g_pf[1].D, out, tmp);
+        memcpy(out, tmp, sizeof(tmp));
+    }
+    pair_xform(g_pf[0].D, out, tmp);
+    memcpy(out, tmp, sizeof(tmp));
+    return true;
+}
+
+// Whether a draw with this strict key stands within `tol` of `pl` in frame `k`.
+static bool pair_near(uint64_t key, const float* pl, int k, float tol) {
+    const PairFrame& F = g_pf[k];
+    auto it = F.by_strict.find(key);
+    if (it == F.by_strict.end()) return false;
+    for (uint32_t i : it->second) {
+        float q[3];
+        if (pair_place(F.recs[i], k, q) && pair_dist(pl, q) < tol) return true;
+    }
+    return false;
+}
+
+// Matching, the last frame (g_pf[0]) against the one before (g_pf[1]).
+static void pairs_match() {
+    PairFrame& C = g_pf[0];
+    const PairFrame& P = g_pf[1];
+    std::vector<uint32_t> free_p, free_c;
+    for (uint32_t i = 0; i < P.recs.size(); i++)
+        if (P.recs[i].cls != PC_OFF) free_p.push_back(i);
+    for (uint32_t i = 0; i < C.recs.size(); i++)
+        if (C.recs[i].cls != PC_OFF) free_c.push_back(i);
+    std::vector<uint32_t> amb;
+    for (int level = PL_STRICT; level <= PL_MAT; level++) {
+        auto key = [level](const PairRec& r) { return level == PL_STRICT ? r.strict : level == PL_GEO ? r.geo : r.mat; };
+        std::unordered_map<uint64_t, std::vector<uint32_t>> gp, gc;
+        for (uint32_t i : free_p) gp[key(P.recs[i])].push_back(i);
+        for (uint32_t i : free_c) gc[key(C.recs[i])].push_back(i);
+        std::vector<uint8_t> taken_p(P.recs.size(), 0), taken_c(C.recs.size(), 0);
+        for (auto& [k, cs] : gc) {
+            auto it = gp.find(k);
+            const size_t np = it == gp.end() ? 0 : it->second.size();
+            if (cs.size() == 1 && np == 1) {
+                PairRec& r = C.recs[cs[0]];
+                r.level = (uint8_t)level;
+                r.prev = (int32_t)it->second[0];
+                taken_c[cs[0]] = 1;
+                taken_p[it->second[0]] = 1;
+            } else if (level == PL_STRICT && ((cs.size() > 1 && np >= 1) || (cs.size() >= 1 && np > 1))) {
+                for (uint32_t c : cs) {
+                    C.recs[c].level = PL_AMB;
+                    taken_c[c] = 1;
+                    amb.push_back(c);
+                }
+                for (uint32_t p : it->second) taken_p[p] = 1;
+            }
+        }
+        free_p.erase(std::remove_if(free_p.begin(), free_p.end(), [&](uint32_t i) { return taken_p[i] != 0; }), free_p.end());
+        free_c.erase(std::remove_if(free_c.begin(), free_c.end(), [&](uint32_t i) { return taken_c[i] != 0; }), free_c.end());
+    }
+    if (amb.empty()) return;
+    // Identical draws: by placement. Unchanged first (exact), then the clearly nearest (near):
+    // within one unit, or a quarter in view space for what stays with the camera, and the next
+    // candidate at least twice as far. The rest stay ambiguous.
+    std::unordered_map<uint64_t, std::vector<uint32_t>> groups;
+    for (uint32_t c : amb) groups[C.recs[c].strict].push_back(c);
+    const bool cam = C.cam;
+    for (auto& [k, cs] : groups) {
+        auto pit = P.by_strict.find(k);
+        if (pit == P.by_strict.end()) continue;
+        const std::vector<uint32_t>& ps = pit->second;
+        struct Cand { float score, dt, dr; uint32_t c, p; };
+        std::vector<Cand> cand;
+        for (uint32_t c : cs) {
+            const PairRec& rc = C.recs[c];
+            const float* mc = &C.mtxs[(size_t)rc.mtx * 12];
+            for (uint32_t p : ps) {
+                const PairRec& rp = P.recs[p];
+                float mp[12];
+                if (rc.moved == 1 && cam) affine_mul(C.D, &P.mtxs[(size_t)rp.mtx * 12], mp);
+                else memcpy(mp, &P.mtxs[(size_t)rp.mtx * 12], sizeof(mp));
+                const float t0[3] = {mp[3], mp[7], mp[11]}, t1[3] = {mc[3], mc[7], mc[11]};
+                const float dt = pair_dist(t0, t1);
+                float dr = 0.0f;
+                for (int i : {0, 1, 2, 4, 5, 6, 8, 9, 10}) dr = std::max(dr, fabsf(mp[i] - mc[i]));
+                cand.push_back({dt + 10.0f * dr, dt, dr, c, p});
+            }
+        }
+        std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+            if (a.score != b.score) return a.score < b.score;
+            if (a.dt != b.dt) return a.dt < b.dt;
+            if (a.dr != b.dr) return a.dr < b.dr;
+            if (a.c != b.c) return a.c < b.c;
+            return a.p < b.p;
+        });
+        std::unordered_set<uint32_t> used_c, used_p;
+        for (const Cand& x : cand) {
+            if (used_c.count(x.c) || used_p.count(x.p)) continue;
+            if (x.dt < 1e-3f && x.dr < 1e-4f) {
+                C.recs[x.c].level = PL_EXACT;
+                C.recs[x.c].prev = (int32_t)x.p;
+                used_c.insert(x.c);
+                used_p.insert(x.p);
+            }
+        }
+        std::unordered_map<uint32_t, std::vector<const Cand*>> best;
+        std::vector<uint32_t> order;
+        for (const Cand& x : cand) {
+            if (used_c.count(x.c) || used_p.count(x.p)) continue;
+            auto& v = best[x.c];
+            if (v.empty()) order.push_back(x.c);
+            v.push_back(&x);
+        }
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return best[a][0]->score < best[b][0]->score; });
+        for (uint32_t c : order) {
+            std::vector<const Cand*> opts;
+            for (const Cand* x : best[c])
+                if (!used_p.count(x->p)) opts.push_back(x);
+            if (opts.empty()) continue;
+            const float thr = C.recs[c].moved != 1 ? 0.25f : 1.0f;
+            if (opts[0]->dt < thr && (opts.size() == 1 || opts[1]->score > 2.0f * std::max(opts[0]->score, 1e-6f))) {
+                C.recs[c].level = PL_NEAR;
+                C.recs[c].prev = (int32_t)opts[0]->p;
+                used_c.insert(c);
+                used_p.insert(opts[0]->p);
+            }
+        }
+    }
+}
+
+// The past-only guard for a pair of the last frame: the motion over its last frame is within
+// the limit, or carries on the motion before it, or every vertex keeps its velocity over the
+// three frames; otherwise held. As measured offline (x6b-interpolation-measurement.md, 4.6).
+static uint8_t pairs_guard(const PairRec& c) {
+    const PairFrame& F0 = g_pf[0];
+    const PairFrame& F1 = g_pf[1];
+    const PairFrame& F2 = g_pf[2];
+    if (!F1.valid || !F2.valid) return PG_NO_T2;
+    if (!c.has_vec) return PG_NO_CAMERA;
+    const float j = c.jump;
+    if (j <= c.lim) return PG_SMALL;
+    const PairRec& p = F1.recs[c.prev];
+    if (!c.ortho) {
+        float pc[3], pp[3];
+        pair_place(c, 0, pc);
+        const bool have_pp = pair_place(p, 1, pp);
+        const float tol = std::max(0.1f, 0.25f * j);
+        if ((pair_near(c.strict, pc, 2, tol) && pair_near(c.strict, pc, 1, tol)) ||
+            (have_pp && pair_near(c.strict, pp, 2, tol) && pair_near(c.strict, pp, 0, tol)))
+            return PG_SWAP;
+    }
+    if (p.has_vec) {
+        float u[3];
+        if (c.moved == 1 && !c.ortho) {
+            if (F0.cam) pair_rotate(F0.D, p.vec, u);
+            else memcpy(u, p.vec, sizeof(u));
+        } else {
+            memcpy(u, p.vec, sizeof(u));
+        }
+        if (pair_dist(u, c.vec) < 0.25f * j) return PG_STEADY;
+    }
+    // Per vertex, over the three frames: vertex i stays vertex i, and keeps its velocity.
+    if ((p.cls == PC_RIGID || p.cls == PC_SKINNED || p.cls == PC_SHAPE) && p.prev >= 0) {
+        const PairRec& q = F2.recs[p.prev];
+        const uint32_t n = p.vcount;
+        if (n && q.vcount == n && c.vcount == n) {
+            const bool att = p.moved != 1 || !F1.cam || !F0.cam;
+            std::vector<float> d1(n), d21(n);
+            for (uint32_t k = 0; k < n; k++) {
+                float a[3], b[3], e[3];
+                const float* A = &F2.pos[3 * (size_t)(q.vfirst + k)];
+                const float* B = &F1.pos[3 * (size_t)(p.vfirst + k)];
+                const float* E = &F0.pos[3 * (size_t)(c.vfirst + k)];
+                if (att) {
+                    memcpy(a, A, sizeof(a));
+                    memcpy(b, B, sizeof(b));
+                } else {
+                    float t[3];
+                    pair_xform(F1.D, A, t);
+                    pair_xform(F0.D, t, a);
+                    pair_xform(F0.D, B, b);
+                }
+                memcpy(e, E, sizeof(e));
+                d1[k] = pair_dist(a, b);
+                const float x = 2 * b[0] - a[0] - e[0], y = 2 * b[1] - a[1] - e[1], z = 2 * b[2] - a[2] - e[2];
+                d21[k] = sqrtf(x * x + y * y + z * z);
+            }
+            const float m1 = pair_median(d1);
+            if (m1 >= 1e-4f) {
+                const float m21 = pair_median(d21);
+                const float r = m21 / std::max(m1, 1e-9f);
+                if (r < 0.5f || m21 * pair_px_per_unit(p, &F1.pos[3 * (size_t)p.vfirst], n) < 0.5f) return PG_CONSISTENT;
+            }
+        }
+    }
+    return PG_JUMP;
+}
+
+// A rigid transform with a scale per axis, for interpolating: GX's 3x4 split into a
+// rotation, its columns' lengths and a translation.
+struct PairPoseParts { float q[4], s[3], t[3]; };
+static bool pair_decompose(const float* m, PairPoseParts& o) {
+    float R[12] = {};
+    for (int c = 0; c < 3; c++) {
+        const float s = sqrtf(m[c] * m[c] + m[4 + c] * m[4 + c] + m[8 + c] * m[8 + c]);
+        if (s < 1e-12f) return false;
+        o.s[c] = s;
+        for (int r = 0; r < 3; r++) R[r * 4 + c] = m[r * 4 + c] / s;
+    }
+    const float det = R[0] * (R[5] * R[10] - R[6] * R[9]) - R[1] * (R[4] * R[10] - R[6] * R[8]) + R[2] * (R[4] * R[9] - R[5] * R[8]);
+    if (det < 0.0f) {
+        o.s[0] = -o.s[0];
+        for (int r = 0; r < 3; r++) R[r * 4] = -R[r * 4];
+    }
+    // Orthogonal columns, to a little rounding; a sheared matrix is not interpolated.
+    for (int a = 0; a < 3; a++)
+        for (int b = a + 1; b < 3; b++)
+            if (fabsf(R[a] * R[b] + R[4 + a] * R[4 + b] + R[8 + a] * R[8 + b]) > 1e-2f) return false;
+    mat_to_quat(R, o.q);
+    o.t[0] = m[3];
+    o.t[1] = m[7];
+    o.t[2] = m[11];
+    return true;
+}
+static void pair_compose(const PairPoseParts& p, float* m) {
+    const float x = p.q[0], y = p.q[1], z = p.q[2], w = p.q[3];
+    const float R[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+                        2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+                        2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)};
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) m[r * 4 + c] = R[r * 3 + c] * p.s[c];
+        m[r * 4 + 3] = p.t[r];
+    }
+}
+// The pose `t` of the way from `a` to `b`.
+static void pair_mix(const PairPoseParts& a, const PairPoseParts& b, float t, float* m) {
+    PairPoseParts o;
+    float q2[4] = {b.q[0], b.q[1], b.q[2], b.q[3]};
+    float d = a.q[0] * q2[0] + a.q[1] * q2[1] + a.q[2] * q2[2] + a.q[3] * q2[3];
+    if (d < 0.0f) {
+        for (float& v : q2) v = -v;
+        d = -d;
+    }
+    float ka = 1.0f - t, kb = t;
+    if (d < 0.9995f) {
+        const float th = acosf(std::min(1.0f, d)), sn = sinf(th);
+        ka = sinf((1.0f - t) * th) / sn;
+        kb = sinf(t * th) / sn;
+    }
+    float n = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        o.q[i] = ka * a.q[i] + kb * q2[i];
+        n += o.q[i] * o.q[i];
+    }
+    n = sqrtf(n);
+    for (int i = 0; i < 4; i++) o.q[i] /= n;
+    for (int i = 0; i < 3; i++) {
+        o.s[i] = a.s[i] + (b.s[i] - a.s[i]) * t;
+        o.t[i] = a.t[i] + (b.t[i] - a.t[i]) * t;
+    }
+    pair_compose(o, m);
+}
+// The poses to interpolate between. A matrix that is not a rotation and a scale per axis (one
+// squashed flat, a sheared one) is interpolated entry by entry instead, where the two differ
+// little: a quarter of their largest entry at most.
+static bool pair_pose(const float* from, const float* to, PairPose& out) {
+    if (!affine_inverse(to, out.to_inv)) return false;
+    memcpy(out.from, from, sizeof(out.from));
+    memcpy(out.to, to, sizeof(out.to));
+    PairPoseParts a, b;
+    out.linear = false;
+    if (pair_decompose(from, a) && pair_decompose(to, b) && (a.s[0] < 0.0f) == (b.s[0] < 0.0f)) return true;
+    float big = 0.0f, diff = 0.0f;
+    for (int i : {0, 1, 2, 4, 5, 6, 8, 9, 10}) {
+        big = std::max(big, fabsf(to[i]));
+        diff = std::max(diff, fabsf(to[i] - from[i]));
+    }
+    if (big <= 0.0f || diff > 0.25f * big) return false;
+    out.linear = true;
+    return true;
+}
+
+// After a batch is drawn (redraw_after): its draws, their pairs with the frame before, the
+// guard, and the moves a redraw of it will make.
+static void pairs_after(const Batch& b, bool presented) {
+    std::swap(g_pf[2], g_pf[1]);
+    std::swap(g_pf[1], g_pf[0]);
+    PairFrame& F = g_pf[0];
+    F.valid = false;
+    F.recs.clear();
+    F.by_strict.clear();
+    g_pair_moves.clear();
+    g_pair_poses.clear();
+    g_pair_sel.clear();
+    g_pair_dirty.clear();   // the batch before's: its vertex buffer is not drawn from again
+    memset(g_pair_stats, 0, sizeof(g_pair_stats));
+    if (!g_pairs_on || !presented || b.vtx_pal.size() != b.verts.size()) return;
+    F.valid = true;
+    F.frame = g_rd_frame;
+    F.cam = g_cam_ok;
+    memcpy(F.D, g_cam_delta, sizeof(F.D));
+    F.pos.resize(b.verts.size() * 3);
+    for (size_t v = 0; v < b.verts.size(); v++) memcpy(&F.pos[v * 3], b.verts[v].pos, 12);
+    F.mtxs = b.mtxs;
+    F.pal = b.pal;
+    F.vtx_pal = b.vtx_pal;
+    static std::vector<uint8_t> skip;
+    mark_offscreen_passes(b, skip);
+    F.recs.resize(b.cmds.size());
+    for (size_t ci = 0; ci < b.cmds.size(); ci++) {
+        const Cmd& c = b.cmds[ci];
+        PairRec& r = F.recs[ci];
+        if (c.type != CmdType::Draw || c.count == 0 || (ci < skip.size() && skip[ci])) continue;
+        const PixelState& st = b.states[c.state];
+        r.cls = PC_NONE;
+        r.mhash = ci < b.pair_hash.size() ? b.pair_hash[ci] : 0;
+        r.flags = ci < b.pair_flags.size() ? b.pair_flags[ci] : 0;
+        r.mat = pair_mat_key(b, c);
+        r.geo = pair_fnv(pair_fnv(r.mat, c.count), c.vcount);
+        r.strict = pair_fnv(r.geo, r.mhash);
+        r.mtx = c.mtx;
+        r.vfirst = c.vfirst;
+        r.vcount = c.vcount;
+        r.count = c.count;
+        r.ortho = (int)st.proj[6] != 0;
+        r.moved = c.state < g_rd_moved.size() ? g_rd_moved[c.state] : 0;
+        r.transparent = pair_transparent(st);
+        memcpy(r.proj, st.proj, sizeof(r.proj));
+        memcpy(r.vp, st.viewport, sizeof(r.vp));
+        double cs[3] = {0, 0, 0};
+        float vb[6] = {1e30f, 1e30f, 1e30f, -1e30f, -1e30f, -1e30f};
+        for (uint32_t v = c.vfirst; v < c.vfirst + c.vcount; v++) {
+            const float* p = b.verts[v].pos;
+            for (int k = 0; k < 3; k++) {
+                cs[k] += p[k];
+                vb[k] = std::min(vb[k], p[k]);
+                vb[3 + k] = std::max(vb[3 + k], p[k]);
+            }
+        }
+        for (int k = 0; k < 3; k++) r.cen[k] = (float)(cs[k] / c.vcount);
+        memcpy(r.vb, vb, sizeof(vb));
+        F.by_strict[r.strict].push_back((uint32_t)ci);
+    }
+    // The frame's camera matrix: the one shared by the most distinct models among opaque,
+    // unskinned perspective draws with a depth range (ties to the larger index count).
+    const float* V = nullptr;
+    {
+        struct Acc { const float* m; std::vector<uint64_t> meshes; uint64_t count; };
+        std::unordered_map<uint64_t, Acc> acc;
+        for (const PairRec& r : F.recs) {
+            if (r.cls == PC_OFF || r.ortho || r.vp[2] == 0.0f || (r.flags & 1) || r.transparent) continue;
+            const float* m = &F.mtxs[(size_t)r.mtx * 12];
+            uint64_t h = 1469598103934665603ull;
+            for (int i = 0; i < 12; i++) {
+                uint32_t w;
+                memcpy(&w, &m[i], 4);
+                h = pair_fnv(h, w);
+            }
+            Acc& a = acc[h];
+            a.m = m;
+            a.meshes.push_back(r.mhash);
+            a.count += r.count;
+        }
+        size_t best_n = 0;
+        uint64_t best_c = 0;
+        for (auto& [h, a] : acc) {
+            std::sort(a.meshes.begin(), a.meshes.end());
+            const size_t n = (size_t)(std::unique(a.meshes.begin(), a.meshes.end()) - a.meshes.begin());
+            const float* m = a.m;
+            const float det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]);
+            if (fabsf(det) <= 1e-6f) continue;
+            if (n > best_n || (n == best_n && a.count > best_c)) {
+                best_n = n;
+                best_c = a.count;
+                V = m;
+            }
+        }
+    }
+    if (!g_pf[1].valid) return;
+    pairs_match();
+    const PairFrame& P = g_pf[1];
+    for (size_t ci = 0; ci < F.recs.size(); ci++) {
+        PairRec& r = F.recs[ci];
+        if (r.cls == PC_OFF) continue;
+        const float* mc = &F.mtxs[(size_t)r.mtx * 12];
+        // Drawn with the camera's own matrix: the camera's move alone moves it, paired or not.
+        if (r.level == PL_NONE || r.level == PL_AMB) {
+            r.cls = V && memcmp(mc, V, 48) == 0 && !r.ortho ? PC_CAMERA : r.level == PL_NONE ? PC_NONE : PC_AMB;
+            continue;
+        }
+        const PairRec& p = P.recs[r.prev];
+        const float* mp = &P.mtxs[(size_t)p.mtx * 12];
+        const bool still = memcmp(mc, mp, 48) == 0 && r.mhash == p.mhash && r.vcount == p.vcount &&
+                           memcmp(r.cen, p.cen, sizeof(r.cen)) == 0 && memcmp(r.vb, p.vb, sizeof(r.vb)) == 0;
+        if (still) r.cls = PC_STILL;
+        else if (V && memcmp(mc, V, 48) == 0 && !r.ortho) r.cls = PC_CAMERA;
+        else if (r.level == PL_GEO || r.level == PL_MAT) r.cls = PC_SHAPE;
+        else if ((r.flags & 1) && ((r.flags >> 8) & 0xFF) > 1) r.cls = PC_SKINNED;
+        else r.cls = PC_RIGID;
+        // The pair's motion over the frame, in the last frame's view space: pixels for an
+        // orthographic draw, view units for what stays with the camera, world units (the
+        // camera's move taken out) for the rest.
+        if (r.ortho) {
+            float a[2], bq[2];
+            r.vec[0] = r.vec[1] = r.vec[2] = 0.0f;
+            if (pair_project(r, p.cen, a) && pair_project(r, r.cen, bq)) {
+                r.vec[0] = bq[0] - a[0];
+                r.vec[1] = bq[1] - a[1];
+            }
+            r.lim = 32.0f;
+            r.has_vec = true;
+        } else if (r.moved != 1) {
+            for (int k = 0; k < 3; k++) r.vec[k] = r.cen[k] - p.cen[k];
+            r.lim = 0.5f;
+            r.has_vec = true;
+        } else if (F.cam) {
+            float q[3];
+            pair_xform(F.D, p.cen, q);
+            for (int k = 0; k < 3; k++) r.vec[k] = r.cen[k] - q[k];
+            r.lim = 1.0f;
+            r.has_vec = true;
+        }
+        r.jump = sqrtf(r.vec[0] * r.vec[0] + r.vec[1] * r.vec[1] + r.vec[2] * r.vec[2]);
+    }
+    for (size_t ci = 0; ci < F.recs.size(); ci++) {
+        PairRec& r = F.recs[ci];
+        g_pair_stats[r.cls]++;
+        if (r.cls != PC_RIGID && r.cls != PC_SKINNED && r.cls != PC_SHAPE) continue;
+        r.guard = pairs_guard(r);
+        if (r.cls == PC_SHAPE) continue;
+        if (r.guard != PG_SMALL && r.guard != PG_STEADY && r.guard != PG_CONSISTENT) { g_pair_stats[8 + r.guard - PG_SWAP]++; continue; }
+        // A background at infinity turns with the camera alone; without the camera's move, what
+        // moves with it cannot be put between its poses.
+        if (r.moved == 2) { r.guard = PG_BACKGROUND; g_pair_stats[8 + PG_BACKGROUND - PG_SWAP]++; continue; }
+        if (r.moved == 1 && !F.cam) { r.guard = PG_NO_CAMERA; g_pair_stats[8 + PG_NO_CAMERA - PG_SWAP]++; continue; }
+        const PairRec& p = P.recs[r.prev];
+        PairMove mv{(uint32_t)ci, (uint32_t)g_pair_poses.size(), 0, (uint32_t)g_pair_sel.size()};
+        auto add = [&](const float* from_raw, const float* to) {
+            float from[12];
+            if (r.moved == 1) affine_mul(F.D, from_raw, from);
+            else memcpy(from, from_raw, sizeof(from));
+            PairPose pose;
+            if (!pair_pose(from, to, pose)) return false;
+            g_pair_poses.push_back(pose);
+            mv.n_pose++;
+            return true;
+        };
+        bool ok = true;
+        if (r.cls == PC_RIGID) {
+            ok = add(&P.mtxs[(size_t)p.mtx * 12], &F.mtxs[(size_t)r.mtx * 12]);
+        } else {
+            // Vertex i of the one is vertex i of the other (the model-space positions are the
+            // same), so its palette entry in each names the matrix to interpolate.
+            std::unordered_map<uint32_t, std::pair<uint32_t, uint16_t>> map;   // entry now -> (entry before, pose)
+            for (uint32_t k = 0; k < r.vcount && ok; k++) {
+                const uint32_t ec = F.vtx_pal[r.vfirst + k], ep = P.vtx_pal[p.vfirst + k];
+                if (ec == ~0u || ep == ~0u) { ok = false; break; }
+                auto it = map.find(ec);
+                if (it == map.end()) {
+                    if (mv.n_pose >= 0xFFFF) { ok = false; break; }
+                    const uint16_t sel = (uint16_t)mv.n_pose;
+                    if (!add(&P.pal[(size_t)ep * 12], &F.pal[(size_t)ec * 12])) { ok = false; break; }
+                    it = map.emplace(ec, std::make_pair(ep, sel)).first;
+                } else if (it->second.first != ep) {
+                    ok = false;
+                    break;
+                }
+                g_pair_sel.push_back(it->second.second);
+            }
+        }
+        if (!ok) {
+            g_pair_poses.resize(mv.first_pose);
+            g_pair_sel.resize(mv.first_sel);
+            r.guard = PG_NO_POSE;
+            g_pair_stats[8 + PG_NO_POSE - PG_SWAP]++;
+            continue;
+        }
+        r.interp = true;
+        g_pair_stats[15]++;
+        g_pair_moves.push_back(mv);
+    }
+    // GCN_REDRAW_PAIRS_LOG=<dir>: per frame (GCN_REDRAW_PAIRS_RANGE=a-b limits it, else
+    // GCN_DUMP_RANGE), each draw's pair and the guard's verdict, as p<frame>.txt.
+    static const char* log = getenv("GCN_REDRAW_PAIRS_LOG");
+    static int lo = -1, hi = -1;
+    static bool parsed = false;
+    if (!parsed) {
+        parsed = true;
+        if (log) plat_make_dirs(log);
+        const char* range = getenv("GCN_REDRAW_PAIRS_RANGE");
+        if (!range) range = getenv("GCN_DUMP_RANGE");
+        if (const char* s = range) {
+            lo = atoi(s);
+            const char* dash = strchr(s, '-');
+            hi = dash ? atoi(dash + 1) : lo;
+        }
+    }
+    if (log && (lo < 0 || ((int)F.frame >= lo && (int)F.frame <= hi))) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/p%05u.txt", log, F.frame);
+        if (FILE* f = fopen(path, "w")) {
+            fprintf(f, "F %u cam=%d prev_valid=%d cmds=%zu\n", F.frame, (int)F.cam, (int)g_pf[1].valid, F.recs.size());
+            for (size_t ci = 0; ci < F.recs.size(); ci++) {
+                const PairRec& r = F.recs[ci];
+                if (r.cls == PC_OFF) continue;
+                fprintf(f, "%zu %u %u %u %d %u %u %u %d %.4f %.2f %u\n", ci, r.count, r.vcount, r.level, r.prev, r.cls, r.guard,
+                        (unsigned)r.moved, (int)r.interp, r.jump, r.lim, (unsigned)((r.flags >> 8) & 0xFF));
+            }
+            fclose(f);
+        }
+    }
+}
+
+// Before a redraw's draws: each moved draw's vertices put at their pose `t` of the way from
+// the frame before's to the last frame's, in the vertex buffer the redraw draws from; at
+// t = 1, or for a draw not moved this time, the batch's own positions.
+static void pairs_apply(Batch& b, float t) {
+    if (!g_pairs_on) return;
+    if (g_pair_moves.empty() && g_pair_dirty.empty()) return;
+    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+    const bool at_end = t >= 1.0f - 1e-6f;
+    auto upload = [&](const Cmd& c, uint32_t stride) {
+        const size_t off = (size_t)((int64_t)c.base_vertex + c.vfirst) * stride;
+        glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)off, (GLsizeiptr)((size_t)c.vcount * stride), b.packed.data() + off);
+    };
+    auto restore = [&](uint32_t ci) {
+        const Cmd& c = b.cmds[ci];
+        const uint32_t stride = packed_stride(draw_ntex(b.states[c.state]));
+        uint8_t* dst = b.packed.data() + (size_t)((int64_t)c.base_vertex + c.vfirst) * stride;
+        for (uint32_t k = 0; k < c.vcount; k++) memcpy(dst + (size_t)k * stride, b.verts[c.vfirst + k].pos, 12);
+        upload(c, stride);
+    };
+    for (uint32_t ci : g_pair_dirty) restore(ci);
+    g_pair_dirty.clear();
+    if (at_end) return;
+    std::vector<float> C;
+    for (const PairMove& mv : g_pair_moves) {
+        const Cmd& c = b.cmds[mv.cmd];
+        C.resize((size_t)mv.n_pose * 12);
+        for (uint32_t i = 0; i < mv.n_pose; i++) {
+            const PairPose& p = g_pair_poses[mv.first_pose + i];
+            float m[12];
+            if (p.linear) {
+                for (int k = 0; k < 12; k++) m[k] = p.from[k] + (p.to[k] - p.from[k]) * t;
+            } else {
+                PairPoseParts a, bb;
+                pair_decompose(p.from, a);
+                pair_decompose(p.to, bb);
+                pair_mix(a, bb, t, m);
+            }
+            affine_mul(m, p.to_inv, &C[(size_t)i * 12]);
+        }
+        const uint32_t stride = packed_stride(draw_ntex(b.states[c.state]));
+        uint8_t* dst = b.packed.data() + (size_t)((int64_t)c.base_vertex + c.vfirst) * stride;
+        const bool skinned = g_pf[0].recs[mv.cmd].cls == PC_SKINNED;
+        for (uint32_t k = 0; k < c.vcount; k++) {
+            const uint32_t sel = skinned ? g_pair_sel[mv.first_sel + k] : 0;
+            float out[3];
+            pair_xform(&C[(size_t)sel * 12], b.verts[c.vfirst + k].pos, out);
+            memcpy(dst + (size_t)k * stride, out, 12);
+        }
+        upload(c, stride);
+        g_pair_dirty.push_back(mv.cmd);
+    }
+}
 
 // Before the game's own drawing of a batch, with redraw on: what a redraw of it will need.
 static void redraw_before(const Batch& b) {
@@ -5394,6 +6139,7 @@ static void redraw_after(const Batch& b, bool presented) {
     g_rd_ready = presented;
     g_rd_frame = g_present_count;
     g_rd_count = 0;
+    pairs_after(b, presented);
 }
 
 bool render_redraw(Batch& b, const float view[16]) {
@@ -5437,6 +6183,7 @@ bool render_redraw(Batch& b, const float view[16]) {
     glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
     glViewport(0, 0, EFB_W * g_scale, EFB_H * g_scale);
     glBindVertexArray(g_vao);
+    pairs_apply(b, g_pairs_t);
     memset(g_zplane, 0, sizeof(g_zplane));
     uint32_t cur_state = UINT32_MAX;
     int cur_prim = -1;
@@ -5555,6 +6302,13 @@ bool render_redraw(Batch& b, const float view[16]) {
         fprintf(stderr, "[redraw] f%u n%u cam=%d support=%u/%u turn=%.3f view_t=%.4f,%.4f,%.4f moved=%u fixed=%u copies=%u %.2fms at=%.3f\n",
                 g_rd_frame, g_rd_count, g_cam_ok ? (g_cam_carried ? 2 : 1) : 0, g_cam_support, g_cam_matched, turn, view[12], view[13], view[14],
                 n_moved, n_fixed, n_copies, ms_since(t_start), std::chrono::duration<double, std::milli>(t_start - t_origin).count());
+        // With pairs: draws moved, then per class (off none amb still camera rigid skinned shape) and
+        // the held by reason (swap jump no-t-2 no-camera no-pose background).
+        if (g_pairs_on)
+            fprintf(stderr, "[redraw-pairs] f%u t=%.3f moved=%zu cls=%u,%u,%u,%u,%u,%u,%u,%u held=%u,%u,%u,%u,%u,%u\n", g_rd_frame, g_pairs_t,
+                    g_pair_moves.size(), g_pair_stats[0], g_pair_stats[1], g_pair_stats[2], g_pair_stats[3], g_pair_stats[4],
+                    g_pair_stats[5], g_pair_stats[6], g_pair_stats[7], g_pair_stats[8], g_pair_stats[9], g_pair_stats[10],
+                    g_pair_stats[11], g_pair_stats[12], g_pair_stats[13]);
     }
     return presented;
 }

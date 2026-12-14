@@ -652,6 +652,11 @@ int main(int argc, char** argv) {
 
     audio_open();
 
+    // GCN_REDRAW_PAIRS=1, with GCN_REDRAW: the redraw also moves draws paired across frames
+    // (gx::render_set_redraw_pairs). The front end keeps what the pairing needs from the start.
+    const bool redraw_pairs = !g_eye_mode && getenv("GCN_REDRAW") && atoi(getenv("GCN_REDRAW")) &&
+                              getenv("GCN_REDRAW_PAIRS") && atoi(getenv("GCN_REDRAW_PAIRS"));
+    if (redraw_pairs) gx::set_collect_pairs(true);
     uint32_t entry = boot_load(iso);
     threads_start_boot(entry);
 
@@ -667,6 +672,10 @@ int main(int argc, char** argv) {
     const double redraw_hz = getenv("GCN_REDRAW_HZ") ? atof(getenv("GCN_REDRAW_HZ")) : 120.0;
     if (redraw_mode) {
         gx::render_set_redraw(true);
+        if (redraw_pairs) {
+            gx::render_set_redraw_pairs(true);
+            fprintf(stderr, "[redraw] pairs on: paired draws are moved between their poses\n");
+        }
         fprintf(stderr, "[redraw] display-rate redraw on: interpolated camera, %s\n",
                 swap != 0 ? "paced by vsync" : (std::to_string(redraw_hz) + " Hz without vsync").c_str());
     }

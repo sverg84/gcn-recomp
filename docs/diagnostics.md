@@ -135,6 +135,17 @@ is redrawn at exactly those points of its interval (0 is the frame before's came
 frame's own), unpaced, so the dumps are the same on every run. At `1` the redraw should match
 the game's frame exactly, which checks the redraw's isolation.
 
+`GCN_REDRAW_PAIRS=1`, with `GCN_REDRAW`, also moves draws paired across frames between their poses
+(graphics.md, "Display-rate redraw", "Pairs"). With `GCN_REDRAW_LOG` it adds a `[redraw-pairs]`
+line per redraw: the draws moved; the draws by class (off-screen or not a draw, unpaired,
+ambiguous, still, the camera's, rigid, skinned, changed shape); and those held, by reason (a swap
+of identical draws, a jump, no frame before the one before, no camera move, a matrix that cannot be
+interpolated, a background band). `GCN_REDRAW_PAIRS_LOG=DIR` writes a file per frame, `p<frame>.txt`
+(within `GCN_REDRAW_PAIRS_RANGE=a-b`, else `GCN_DUMP_RANGE`): per draw, its cmd index, index and
+vertex counts, how it was paired (none, strict, geo, mat, exact, near, ambiguous) and with which
+cmd of the frame before, its class, the guard's verdict, how it moves with the camera, whether it
+is moved, its motion over the frame and the limit it was held to.
+
 ## The frontend's options
 
 A game project chooses the desktop frontend's options with one hook,

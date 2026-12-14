@@ -244,6 +244,16 @@ struct Batch {
     // the frame was ready, whenever the render thread gets to it. The display-rate redraw
     // times its camera from it (docs/graphics.md).
     int64_t ready_ns = 0;
+    // What the display-rate redraw pairs draws across frames by (render_set_redraw_pairs),
+    // filled only while set_collect_pairs is on. Per cmd: a hash of the model-space
+    // positions of the front-end draws folded into it, and their matrix use (bit 0: indexed
+    // per vertex; bits 8-15: the most distinct matrices one of them used; bits 24-31: how
+    // many were folded in, to 255). Per vertex: the entry of `pal` it was transformed by, or
+    // ~0u for the cmd's own matrix (Cmd::mtx). `pal` holds those matrices as `mtxs` does.
+    std::vector<uint64_t> pair_hash;
+    std::vector<uint32_t> pair_flags;
+    std::vector<uint32_t> vtx_pal;
+    std::vector<float> pal;
 
     // A race frame's batch is eight megabytes or so, and a fresh one grew into that
     // from nothing every frame -- reallocating and copying the vertex array a dozen
@@ -262,6 +272,9 @@ struct Batch {
 // Submission queue (guest thread -> render thread)
 void submit_batch(std::unique_ptr<Batch> b);
 std::unique_ptr<Batch> take_batch(int timeout_ms);
+// Whether the front end fills Batch::pair_hash, pair_flags, vtx_pal and pal. Off by
+// default; set before the guest starts.
+void set_collect_pairs(bool on);
 
 // A game that turns its own camera after the viewer's head -- so that what the head looks
 // at is on the game's screen, where its targeting and its 2D overlays work -- says by how

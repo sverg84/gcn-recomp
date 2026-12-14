@@ -17,5 +17,6 @@ void render_set_push_out(float) {}
 void render_set_redraw_fixed_band(float) {}
 void render_set_redraw_filter(RedrawFilter) {}
 void render_set_redraw_background_band(float) {}
+void render_set_redraw_pairs(bool) {}
 uint32_t present_count() { return 0; }
 }  // namespace gx

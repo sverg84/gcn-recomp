@@ -668,6 +668,51 @@ reflection, a projected texture) and fog's depth are the game camera's; a marker
 projects onto its 2D picture itself (orthographic, so it stays) lags what it marks by the
 camera's move.
 
+### Pairs
+
+With `render_set_redraw_pairs` (`GCN_REDRAW_PAIRS=1`; off by default) a redraw also moves what
+moves by itself, where that can be told safely: a draw paired with the same draw in the batch
+before is drawn between its two poses, `t` of the way, as the camera is.
+
+**Pairing, by keys that never use the matrix.** A draw's material key is its pixel pipeline's state
+(blending, depth, the pixel engine's control, alpha compare, the generation mode), its texture
+coordinate and colour counts, its projection type, whether it is in view space, its depth band,
+its textures (by content; a copy of the EFB by its format) and the TEV's active stages (the
+registers of stages past the last are whatever earlier draws left there, and they change
+under an unchanged draw). Draws are paired by that key with their index and vertex counts and a
+hash of their model-space positions (strict), then without the hash (geo), then by the key alone
+(mat), each only where the key is unique in both batches. Identical draws sharing a strict key --
+debris, lights, the ticks of a gauge -- are paired by placement: where one is unchanged, then
+where one is clearly the nearest (under one unit away, or a quarter in view space for what stays
+with the camera, and the next at least twice as far). The rest are left unpaired; never by draw
+order. The front end keeps what the keys need (`set_collect_pairs`): per cmd, the model-space
+hash and how its vertices pick their matrices, and per vertex, the matrix it was transformed by
+(`Batch::pair_hash`, `pair_flags`, `vtx_pal`, `pal`).
+
+**What is moved.** Only strict pairs (the model unchanged): a draw with one matrix is drawn
+between the two (`rigid`), and a draw whose vertices pick matrices from a palette between each
+pair of them, vertex i of the one being vertex i of the other (`skinned`). For what moves with the
+camera, the earlier matrix is first taken into the later batch's view space by the camera's move,
+so that the draw's own motion is what is interpolated: a matrix is split into a rotation, a scale
+per axis and a translation, and interpolated by those. One that does not split that way (squashed
+flat, sheared) is interpolated entry by entry where its entries changed by a quarter of the
+largest at most, and held otherwise. A draw is moved by rewriting its vertices' positions in the
+vertex buffer before the redraw draws it (the batch's own positions are put back at t = 1 and
+before the next batch), so the game's drawing never sees them.
+
+**The guard, from the frames so far.** A pair is held -- drawn at its newest pose, under the
+redraw's camera -- when its motion over the last frame is large (a unit, half a unit in view space
+for what stays with the camera, 32 pixels for an orthographic draw) and none of these holds:
+the same draw moved by about the same (within a quarter) over the frame before; every vertex kept
+its velocity over the three frames (the median change against the median motion under a half, or
+under half a pixel). It is also held when the frames before show two identical draws standing still
+that the pair would join. A renderer interpolating between the last two batches has those and the
+one before, never the next.
+
+**Everything else** -- unpaired, ambiguous, a model that changed shape (a particle system rebuilt
+each frame), a held pair, a background band -- is drawn as the game drew it under the redraw's
+camera: it still steps at the field rate, a step ahead of what is moved.
+
 ## Texture lifetimes and EFB copies
 
 **Who decides a texture is dead.** The front end decodes a texture when the game first

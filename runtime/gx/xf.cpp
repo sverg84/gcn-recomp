@@ -108,6 +108,10 @@ Batch::~Batch() {
     b.indices.swap(indices);
     b.states.swap(states);
     b.mtxs.swap(mtxs);
+    b.pair_hash.swap(pair_hash);
+    b.pair_flags.swap(pair_flags);
+    b.vtx_pal.swap(vtx_pal);
+    b.pal.swap(pal);
     b.new_textures.swap(new_textures);
     b.dead_textures.swap(dead_textures);
     // Emptied now, on the thread that is done with it: the decoded textures go with it.
@@ -117,6 +121,10 @@ Batch::~Batch() {
     b.indices.clear();
     b.states.clear();
     b.mtxs.clear();
+    b.pair_hash.clear();
+    b.pair_flags.clear();
+    b.vtx_pal.clear();
+    b.pal.clear();
     b.new_textures.clear();
     b.dead_textures.clear();
     std::lock_guard<std::mutex> lk(pool_mutex());
@@ -192,6 +200,9 @@ static void flush_batch() {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+static bool g_collect_pairs = false;
+void set_collect_pairs(bool on) { g_collect_pairs = on; }
+
 static inline float xf_f(uint32_t i) {
     uint32_t v = g_state.xf_mem[i & 0x7FF];
     float f;
@@ -1379,6 +1390,25 @@ void renderer_draw(const DrawCall& dc) {
     g_fe_draws++;
 }
 
+// Folds one front-end draw's pairing facts (Batch::pair_hash, pair_flags) into the cmd it
+// landed in.
+static void pair_fold(Batch& b, uint32_t ci, uint64_t h, uint32_t flags) {
+    if (b.pair_hash.size() <= ci) {
+        b.pair_hash.resize(ci + 1, 0);
+        b.pair_flags.resize(ci + 1, 0);
+    }
+    uint32_t& f = b.pair_flags[ci];
+    const uint32_t folded = f >> 24;
+    if (folded == 0) {
+        b.pair_hash[ci] = h;
+        f = flags | (1u << 24);
+        return;
+    }
+    b.pair_hash[ci] = (b.pair_hash[ci] ^ h) * 1099511628211ull + 0x9E3779B97F4A7C15ull;
+    const uint32_t nd = std::max((f >> 8) & 0xFF, (flags >> 8) & 0xFF);
+    f = (f & 1u) | (flags & 1u) | (nd << 8) | ((folded < 255 ? folded + 1 : 255) << 24);
+}
+
 static void draw_impl(const DrawCall& dc) {
     if (dc.count == 0) return;
     const Layout& L = layout_for(dc.vat);
@@ -1390,6 +1420,33 @@ static void draw_impl(const DrawCall& dc) {
     pd.in.resize(first_in + dc.count);
     InVertex* const g_in = pd.in.data() + first_in;
     for (uint32_t i = 0; i < dc.count; i++) decode_vertex(L, p, g_in[i]);
+    // The pairing facts (set_collect_pairs): the model-space positions' hash, the matrices
+    // the vertices select, and each vertex's entry in the batch's palette.
+    uint64_t pair_h = 1469598103934665603ull ^ dc.count;
+    uint32_t pair_flags = 0;
+    if (g_collect_pairs) {
+        Batch& pb = batch();
+        const uint32_t vbase = (uint32_t)pb.verts.size();
+        pb.vtx_pal.resize(vbase + dc.count, ~0u);
+        uint64_t mset = 0;
+        uint32_t entry[64];
+        for (uint32_t i = 0; i < dc.count; i++) {
+            uint32_t w[3];
+            memcpy(w, g_in[i].pos, sizeof(w));
+            for (int k = 0; k < 3; k++) pair_h = (pair_h ^ w[k]) * 1099511628211ull;
+            const uint32_t pn = g_in[i].pnmtx & 63;
+            if (!(mset >> pn & 1)) {
+                mset |= 1ull << pn;
+                entry[pn] = (uint32_t)pb.pal.size() / 12;
+                if (L.pnmtx)
+                    for (int k = 0; k < 12; k++) pb.pal.push_back(xf_f(pn * 4 + k));
+            }
+            if (L.pnmtx) pb.vtx_pal[vbase + i] = entry[pn];
+        }
+        uint32_t nd = 0;
+        for (uint64_t m = mset; m; m &= m - 1) nd++;
+        pair_flags = (L.pnmtx ? 1u : 0u) | (nd << 8);
+    }
     if (L.nrm_desc) {
         const InVertex& last = g_in[dc.count - 1];
         memcpy(g_last_nrm, last.nrm, sizeof(g_last_nrm));
@@ -1641,6 +1698,7 @@ static void draw_impl(const DrawCall& dc) {
             last.count += count;
             last.vcount += dc.count;
             pd.draws.back().cmd = (uint32_t)b.cmds.size() - 1;
+            if (g_collect_pairs) pair_fold(b, (uint32_t)b.cmds.size() - 1, pair_h, pair_flags);
             return;
         }
     }
@@ -1655,6 +1713,7 @@ static void draw_impl(const DrawCall& dc) {
     c.vcount = dc.count;
     pd.draws.back().cmd = (uint32_t)b.cmds.size();
     b.cmds.push_back(c);
+    if (g_collect_pairs) pair_fold(b, (uint32_t)b.cmds.size() - 1, pair_h, pair_flags);
 }
 
 // ---------------------------------------------------------------------------

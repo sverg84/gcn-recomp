@@ -225,6 +225,12 @@ bool render_redraw(Batch& b, const float view[16]);
 // False, with the identity, where there is none (a cut, nothing recognised in both).
 bool render_redraw_camera(float t, float view[16]);
 bool render_redraw_camera_known();
+// Beyond the camera: draws paired with the same draw in the frame before, by keys that never
+// use the matrix and only where the pairing is unique, are drawn between their two poses --
+// one matrix, or each matrix of a skinning palette -- unless their motion over the last frame
+// is large and breaks from the motion before it. Everything else is drawn as the game drew it,
+// under the redraw's camera. Needs set_collect_pairs on the front end. Off by default.
+void render_set_redraw_pairs(bool on);
 // What stays with the camera in a redraw besides orthographic draws and those the game placed
 // in view space: draws whose viewport depth band ends at or before `band` (a weapon or a visor
 // a game keeps in a near band of its own), and those a game's filter names (true: stays). The
