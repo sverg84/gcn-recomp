@@ -242,13 +242,33 @@ function(gcn_add_game)
 
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-  # The game image is supplied by the user: an uncompressed .iso or a .ciso.
+  # The game image is supplied by the user: an uncompressed .iso or a .ciso. When the
+  # folder holds several, the default is the first whose disc ID (the first six bytes of
+  # the disc; in a CISO, of its first block, after the 0x8000-byte header) is this game's,
+  # so images of other games kept beside it are passed over. With none matching it is the
+  # first, as before, and extract_dol.py says whose disc it is. An image given with
+  # -DGAME_ISO, or already in the cache, is kept as it is.
   file(GLOB _rom_images ${G_IMAGE_DIR}/*.iso ${G_IMAGE_DIR}/*.ciso)
   list(LENGTH _rom_images _rom_count)
-  if(_rom_count GREATER 0)
+  set(_default_iso "")
+  string(HEX "${G_DISC_ID}" _want_id)
+  foreach(_img IN LISTS _rom_images)
+    file(READ "${_img}" _magic LIMIT 4 HEX)
+    if(_magic STREQUAL "4349534f")   # "CISO"
+      file(READ "${_img}" _id OFFSET 32768 LIMIT 6 HEX)
+    else()
+      file(READ "${_img}" _id LIMIT 6 HEX)
+    endif()
+    if(_id STREQUAL _want_id)
+      set(_default_iso "${_img}")
+      break()
+    endif()
+  endforeach()
+  if(NOT _default_iso AND _rom_count GREATER 0)
     list(GET _rom_images 0 _default_iso)
-  else()
-    set(_default_iso "")
+  endif()
+  if(_rom_count GREATER 1 AND NOT DEFINED CACHE{GAME_ISO})
+    message(STATUS "${_rom_count} disc images in ${G_IMAGE_DIR}; the default is ${_default_iso}")
   endif()
   set(GAME_ISO "${_default_iso}" CACHE FILEPATH "Your ${G_TITLE} disc image (.iso or .ciso)")
 
