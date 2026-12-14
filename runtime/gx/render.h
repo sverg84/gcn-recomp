@@ -170,6 +170,7 @@ struct EfbCopyCmd {
     uint32_t clear_z_value;                // 24-bit
     bool writeback;                        // write it to RAM too (set_copy_writeback in gx.h)
     uint32_t writeback_ticket;             // which, for copy_writeback_done
+    float out_aspect;                      // a display copy's output aspect (set_frame_aspect in gx.h), 0 for 4:3
 };
 
 // A copy written back (EfbCopyCmd::writeback): the renderer hands over its bytes, encoded

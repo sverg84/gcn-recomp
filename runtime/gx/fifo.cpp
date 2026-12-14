@@ -384,6 +384,7 @@ static void skim_sync(gx::SkimSync kind, uint32_t value, std::vector<uint8_t>&) 
         else pe_signal_token((uint16_t)value, kind == gx::SkimSync::TokenInt);
         break;
     case gx::SkimSync::Frame:
+        gx::frame_aspect_issue();  // before the copy is handed over: the front end takes it there
         fe_submit();
         g_frame_ends.push_back(g_fe_handed);
         while (g_frame_ends.size() > kFeMaxFrames) {

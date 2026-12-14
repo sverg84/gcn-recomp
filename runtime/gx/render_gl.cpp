@@ -9,6 +9,7 @@
 #include "gl.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -2783,12 +2784,15 @@ static GLuint g_output_fbo = 0;
 // having produced a new frame (a VR compositor wants one every display frame, which is
 // far more often than this game renders).
 // Blit a rect of a texture laid out like the EFB (guest row r at GL row h - 1 - r) to the
-// output, letterboxed to 4:3.
-static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh);
+// output, fitted to the display copy's aspect (EfbCopyCmd::out_aspect: 0 is 4:3) and
+// letterboxed or pillarboxed in the window.
+static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh,
+                                float aspect);
 static void blit_to_output(const EfbCopyCmd& c, GLuint src_tex) {
-    blit_rect_to_output(src_tex, EFB_W, EFB_H, c.src_x, c.src_y, c.src_w, c.src_h);
+    blit_rect_to_output(src_tex, EFB_W, EFB_H, c.src_x, c.src_y, c.src_w, c.src_h, c.out_aspect);
 }
-static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh) {
+static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh,
+                                float aspect) {
     glBindFramebuffer(GL_FRAMEBUFFER, g_output_fbo);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
@@ -2800,10 +2804,15 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, 
     glViewport(0, 0, g_win_w, g_win_h);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    // Letterbox to 4:3
+    // Fit the frame's shape: 4:3 by default, exactly as before set_frame_aspect existed.
     int w = g_win_w, h = g_win_h;
     int vw = w, vh = w * 3 / 4;
     if (vh > h) { vh = h; vw = h * 4 / 3; }
+    if (aspect > 0.0f && aspect != 4.0f / 3.0f) {
+        vw = w;
+        vh = (int)std::lround(w / (double)aspect);
+        if (vh > h) { vh = h; vw = (int)std::lround(h * (double)aspect); }
+    }
     glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
     float rect[4] = {(float)rx / tex_w, (float)(ry + rh) / tex_h, (float)(rx + rw) / tex_w, (float)ry / tex_h};
     glActiveTexture(GL_TEXTURE0);
@@ -2941,7 +2950,7 @@ static void present(const EfbCopyCmd& c) {
                                            (int)g_present_count <= range_hi);
     if (xfb) {
         if (g_dump_dir && g_dump_every && in_range && g_present_count % g_dump_every == 0) dump_xfb(*xfb, c.dst_w);
-        blit_rect_to_output(xfb->tex, c.dst_w, xfb->h, 0, 0, c.dst_w, xfb->h);
+        blit_rect_to_output(xfb->tex, c.dst_w, xfb->h, 0, 0, c.dst_w, xfb->h, c.out_aspect);
         return;
     }
     if (g_dump_dir && g_dump_every && in_range && g_present_count % g_dump_every == 0) dump_efb(c);

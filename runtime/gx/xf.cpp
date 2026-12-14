@@ -1751,6 +1751,27 @@ static CopyWritebackFilter g_copy_writeback;
 void set_copy_writeback(CopyWritebackFilter filter) { g_copy_writeback = filter; }
 static std::atomic<bool> g_copy_writeback_native{false};
 void set_copy_writeback_native(bool on) { g_copy_writeback_native = on; }
+
+// set_frame_aspect. The guest thread's value goes to the front end in the stream's order:
+// threaded, the skim queues it at each display copy it meets (frame_aspect_issue), before the
+// copy is handed over, and the front end takes one per display copy it makes; inline, the
+// copy is made on the guest thread and reads it directly.
+static float g_frame_aspect = 0.0f;  // 0 for 4:3
+static std::mutex g_frame_aspect_mutex;
+static std::deque<float> g_frame_aspects;
+void set_frame_aspect(float aspect) { g_frame_aspect = aspect > 0.0f ? aspect : 0.0f; }
+void frame_aspect_issue() {
+    std::lock_guard<std::mutex> lk(g_frame_aspect_mutex);
+    g_frame_aspects.push_back(g_frame_aspect);
+}
+static float frame_aspect_take() {
+    if (!g_fe_threaded) return g_frame_aspect;
+    std::lock_guard<std::mutex> lk(g_frame_aspect_mutex);
+    if (g_frame_aspects.empty()) return 0.0f;
+    float a = g_frame_aspects.front();
+    g_frame_aspects.pop_front();
+    return a;
+}
 bool copy_writeback_native() {
     static const int env = getenv("GCN_COPY_NATIVE") ? atoi(getenv("GCN_COPY_NATIVE")) : -1;
     return env >= 0 ? env != 0 : g_copy_writeback_native.load();
@@ -1856,6 +1877,7 @@ void renderer_efb_copy(uint32_t dest_addr, bool /*unused*/) {
     if (cc.to_xfb) {
         Cmd pc{};
         pc.type = CmdType::Present;
+        cc.out_aspect = frame_aspect_take();
         pc.copy = cc;
         batch().cmds.push_back(pc);
     }

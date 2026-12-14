@@ -766,8 +766,8 @@ scale, and the batch tails drawn ahead; and each one read at the scale says what
 
 ## The output filter and anisotropy
 
-The finished frame goes to the window through one blit (`blit_rect_to_output`), letterboxed
-to 4:3. By default it is a single bilinear tap per output pixel, which at a high internal
+The finished frame goes to the window through one blit (`blit_rect_to_output`), fitted to
+4:3 unless the game says otherwise (below). By default it is a single bilinear tap per output pixel, which at a high internal
 scale in a small window -- a 2560-row frame shown 1080 rows tall -- reads four of the texels
 under each pixel and drops the rest: most of what the supersampling cost is lost, and the
 picture shimmers as if it were never supersampled. `render_set_output_filter` (before
@@ -792,6 +792,27 @@ copy is bound with one level and never takes it, and palettes are fetched texel 
 Such samplers are cached apart, keyed by both whole mode words: the ordinary cache's key
 folds the level count into its top two bits, where counts that differ by a multiple of four
 collide.
+
+## A frame's shape on the display
+
+A game can draw a picture wider than 4:3 into the same EFB, squeezed (anamorphic): it widens
+its projections and leaves the EFB, the viewport and everything that reads them as they were.
+`gx::set_frame_aspect(width / height)` then tells the renderer the shape to show such a frame
+at; `blit_rect_to_output` fits a rectangle of that shape in the window, letterboxed or
+pillarboxed, and stretches the copy over it. 0, the default, is 4:3, through the same integer
+arithmetic as before. The output filters need nothing more: area and sharp take each axis's
+own ratio, so a stretch is filtered correctly in both.
+
+The value belongs to the frame, not to the moment the renderer draws it. The guest sets it on
+its own thread; with the front end on another, the skim queues the value at each display copy
+it meets, before handing the copy over (`frame_aspect_issue`), and the front end takes one per
+display copy it makes, so each copy carries the value it was issued with
+(`EfbCopyCmd::out_aspect`) whatever the threads' lag. With `GCN_GX_SYNC=1` the copy is made on
+the guest thread and reads the value directly. A copy that completes an XFB assembled in parts
+carries its own value, so a game sets it before the frame's last display copy.
+
+Frame dumps (`--dump-dir`) are the copy as drawn, anamorphic, so they do not depend on it;
+present capture (`GCN_PRESENT_DUMP`) shows the fitted output.
 
 ## Programs built in the background
 

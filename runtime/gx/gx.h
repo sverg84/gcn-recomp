@@ -123,6 +123,16 @@ void set_copy_writeback(CopyWritebackFilter filter);
 void set_copy_writeback_native(bool on);
 // The guest thread's part, at each display copy, with the count of them so far.
 void copy_writebacks_land(uint32_t frames);
+// The shape the frames copied for display from now on are shown at, as width over height:
+// the renderer fits a rectangle of that shape in the window and stretches the copy to it.
+// 0 (the default) means 4:3, the hardware's picture. A game that draws a wider view into the
+// same EFB (anamorphically) sets it before the display copy of such a frame and back to 0 for
+// the next one that isn't; each display copy carries the value it was made with, so the
+// renderer's queue and a replay keep it with its frame. Frame dumps are the copy as drawn,
+// whatever its shape. Guest thread only.
+void set_frame_aspect(float aspect);
+// The skim's part, on the guest thread, at each display copy it meets (fifo.cpp).
+void frame_aspect_issue();
 
 enum class SkimSync { Token, TokenInt, Finish, Frame };
 using SkimSyncFn = void (*)(SkimSync kind, uint32_t value, std::vector<uint8_t>& out);
