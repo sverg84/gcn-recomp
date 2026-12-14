@@ -726,7 +726,72 @@ suit one it reads once, straight after making it. Before landing, the filter is 
 with `clear` false, whether the copy is still wanted: in the frames since, the game may have
 freed that memory, and the bytes are dropped rather than written over its new owner.
 `GCN_COPYLOG=1` prints each write-back as it lands or is dropped, with how many of its bytes
-are not zero.
+are not zero, and a hash of them.
+
+**Write-backs at the hardware's resolution.** The bytes are read one texel per hardware
+pixel from a copy made at the internal scale, texel s/2 of each s x s block. Only at an odd
+scale is that texel's centre the hardware pixel's own sample point; at an even scale the
+sample point is a corner of four texels, and the texel read is a quarter of a hardware pixel
+off it. So along the edges of what ids mark, the bytes differ from one scale to the next, and
+a game that counts which id covers the most of the block can pick differently -- and spends
+a few instructions differently, which moves its clock, whatever it picks. Measured: at scale 2
+a 32x64 id copy agreed with scale 1's on a quarter to four fifths of frames, scale 3 with scale
+1 on 98-99%.
+
+`gx::set_copy_writeback_native(true)` makes the bytes the hardware's at every scale. At a
+write-back copy the renderer draws again, into a target of the EFB's own size with the scale
+set to 1 for them (`native_redraw`), the draws that made what it copies: from the latest clear
+covering the copy's rect in colour, alpha and depth -- a clearing copy earlier in the batch,
+or one from an earlier batch, which is how a frame starts on the console -- with any clears in
+between made again in their rects. A clear only writes what the colour, alpha and z update
+enables allow at the copy, so a game can end frame after frame with a display copy that clears
+colour and depth and keeps alpha: what the EFB's alpha holds then goes back to the last clear
+of all three, frames earlier. A batch need not end at that clear either (the frontend can take
+it after the game has begun the next frame, or a render to texture can clear a corner of the
+EFB after the display copy). So what a batch hands on is its base -- its last clear of colour,
+alpha and depth at least as large as the base it was handed -- and, when anything follows the
+base (draws, or clears of less), that tail drawn into the native target as the batch ends; the
+next batch goes on from what the target holds. Before this, the first write-back after a
+stretch of alpha-keeping display copies found no clear to start from and was read at the
+scale. The copy
+program then makes the copy from that at 1:1, and the bytes are read from it
+(`native_writeback`); the copy the GPU samples is still made at the scale, so the picture is
+unchanged. Copies in between that do not clear are not made again, so a draw in the range that
+samples one sees it as it stands at the write-back. With no covering clear the copy is read at
+the scale, as before, and that is said once on stderr. The cost is a second pass over the
+frame's draws up to the copy, at scale 1, in frames with a write-back, at scales above 1.
+Off by default; `GCN_COPY_NATIVE=0` or `1` overrides the game. With `GCN_COPYLOG=1`, every 600
+frames that had any, a line counts the write-backs made from the redraw, those read at the
+scale, and the batch tails drawn ahead; and each one read at the scale says what was carried.
+
+## The output filter and anisotropy
+
+The finished frame goes to the window through one blit (`blit_rect_to_output`), letterboxed
+to 4:3. By default it is a single bilinear tap per output pixel, which at a high internal
+scale in a small window -- a 2560-row frame shown 1080 rows tall -- reads four of the texels
+under each pixel and drops the rest: most of what the supersampling cost is lost, and the
+picture shimmers as if it were never supersampled. `render_set_output_filter` (before
+`render_init`) picks a filter of its own program, so the default keeps exactly the program it
+had:
+
+- **area (1)**: where the frame has more texels than the output has pixels, n x n bilinear
+  taps spread evenly over each output pixel's footprint (n up to 8 per axis) are averaged: a
+  box filter, which resolves the supersampling. Where it has fewer, one bilinear tap, as the
+  default.
+- **sharp (2)**: area when larger; when smaller, sharp bilinear -- the largest whole-number
+  scale with nearest texels, blended only across the seam between two texels, so a 640-wide
+  frame at scale 1 in a 1920 window is crisp without the uneven pixels of plain nearest.
+
+Every tap is clamped inside the rect being shown (half a texel in), so the EFB's rows below
+the picture never bleed into its bottom edge.
+
+`render_set_max_anisotropy` (before `render_init`) gives decoded textures that are sampled
+with mipmaps and a linear minification up to that much anisotropic filtering, where the
+driver has `GL_EXT_texture_filter_anisotropic` or `GL_ARB_texture_filter_anisotropic`. An EFB
+copy is bound with one level and never takes it, and palettes are fetched texel by texel.
+Such samplers are cached apart, keyed by both whole mode words: the ordinary cache's key
+folds the level count into its top two bits, where counts that differ by a multiple of four
+collide.
 
 ## Programs built in the background
 

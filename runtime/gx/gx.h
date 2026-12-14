@@ -111,6 +111,16 @@ void set_draw_sync_lag(bool on);
 // `dest` is the physical address the copy register holds.
 using CopyWritebackFilter = bool (*)(uint32_t dest, uint32_t w, uint32_t h, uint32_t format, bool clear);
 void set_copy_writeback(CopyWritebackFilter filter);
+// Where a written-back copy's bytes come from. By default they are read from the copy as the
+// renderer made it, at its internal scale, one texel from each hardware pixel's block -- and
+// which texel depends on the scale, so ids drawn into the frame can come out different at
+// each scale along the edges of what they mark (the texel s/2 of an s x s block lies on the
+// hardware's sample point only when s is odd). With this on, the renderer draws the frame
+// again at the hardware's own resolution, from the last clear that covers the copy up to the
+// copy, and the bytes come from that: the same at every scale, and the hardware's. It costs
+// one more pass over those draws, at scale 1, for each frame with such a copy, and only when
+// the scale is above 1. Off by default; GCN_COPY_NATIVE=0 or 1 overrides the game.
+void set_copy_writeback_native(bool on);
 // The guest thread's part, at each display copy, with the count of them so far.
 void copy_writebacks_land(uint32_t frames);
 

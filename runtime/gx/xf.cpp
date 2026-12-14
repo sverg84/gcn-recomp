@@ -1741,6 +1741,12 @@ static constexpr uint32_t kWritebackLag = 2;
 std::atomic<bool> g_renderer_writes_back{false};
 static CopyWritebackFilter g_copy_writeback;
 void set_copy_writeback(CopyWritebackFilter filter) { g_copy_writeback = filter; }
+static std::atomic<bool> g_copy_writeback_native{false};
+void set_copy_writeback_native(bool on) { g_copy_writeback_native = on; }
+bool copy_writeback_native() {
+    static const int env = getenv("GCN_COPY_NATIVE") ? atoi(getenv("GCN_COPY_NATIVE")) : -1;
+    return env >= 0 ? env != 0 : g_copy_writeback_native.load();
+}
 
 void copy_writeback_done(uint32_t ticket, std::vector<uint8_t>&& bytes) {
     std::lock_guard<std::mutex> lk(g_wb_mutex);
@@ -1778,13 +1784,18 @@ void copy_writebacks_land(uint32_t frames) {
             debug_guard_dma("EFB copy write-back", w.dest, (uint32_t)w.bytes.size());
         }
         // GCN_COPYLOG: each write-back as it lands, or is dropped, with how many of its bytes
-        // are not zero (an id buffer with nothing in it is all zero).
+        // are not zero (an id buffer with nothing in it is all zero) and a hash of them (FNV-1a),
+        // so that two runs -- at two internal scales, say -- can be compared copy by copy.
         static const bool copylog = getenv("GCN_COPYLOG") != nullptr;
         if (copylog) {
             size_t nz = 0;
-            for (uint8_t b : w.bytes) nz += b != 0;
-            fprintf(stderr, "[copy] write-back of %08X from frame %u %s at %u: %zu bytes, %zu not zero\n", w.dest,
-                    w.frame + 1, land ? "landed" : "dropped", frames, w.bytes.size(), nz);
+            uint32_t h = 2166136261u;
+            for (uint8_t b : w.bytes) {
+                nz += b != 0;
+                h = (h ^ b) * 16777619u;
+            }
+            fprintf(stderr, "[copy] write-back of %08X from frame %u %s at %u: %zu bytes, %zu not zero, hash %08X\n", w.dest,
+                    w.frame + 1, land ? "landed" : "dropped", frames, w.bytes.size(), nz, h);
         }
         g_wb.pop_front();
     }
@@ -1822,8 +1833,9 @@ void renderer_efb_copy(uint32_t dest_addr, bool /*unused*/) {
         const Batch& cb = batch();
         for (size_t i = cb.cmds.size(); i-- > 0 && cb.cmds[i].type == CmdType::Draw;) draws++;
         fprintf(stderr, "[copy] f%u xfb=%d dest=%08X dst=%ux%u src=%ux%u@%u,%u fmt=%X clear=%d "
-                "half=%d pe=%06X pixfmt=%u depth=%d draws=%u seq=%u\n", g_frame_counter, cc.to_xfb, dest_addr, cc.dst_w, cc.dst_h,
-                cc.src_w, cc.src_h, cc.src_x, cc.src_y, cc.format, cc.clear, (int)half, v, bp[0x43] & 7, (int)cc.depth, draws, (uint32_t)g_draw_seq);
+                "half=%d pe=%06X pixfmt=%u depth=%d draws=%u seq=%u clears=%s%s%s\n", g_frame_counter, cc.to_xfb, dest_addr, cc.dst_w, cc.dst_h,
+                cc.src_w, cc.src_h, cc.src_x, cc.src_y, cc.format, cc.clear, (int)half, v, bp[0x43] & 7, (int)cc.depth, draws, (uint32_t)g_draw_seq,
+                cc.clear && cc.clear_color ? "c" : "", cc.clear && cc.clear_alpha ? "a" : "", cc.clear && cc.clear_z ? "z" : "");
     }
     if (!cc.to_xfb) cc.tex_id = texture_register_efb_copy(dest_addr, cc.dst_w, cc.dst_h, cc.format);
     // In the GCN_MTXLOG dump, so the draws it lists can be read against the pass

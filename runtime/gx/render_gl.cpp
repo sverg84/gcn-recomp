@@ -361,6 +361,13 @@ static GLuint g_copy_prog, g_copy_vao;
 static GLint g_copy_u_src, g_copy_u_rect, g_copy_u_mode, g_copy_u_depth;
 static GLuint g_blit_prog;
 static GLint g_blit_u_src, g_blit_u_rect;
+// The output filters other than plain bilinear (render_set_output_filter), in a program of their own so that the
+// default keeps exactly the program it always had.
+static GLuint g_blitf_prog;
+static GLint g_blitf_u_src, g_blitf_u_rect, g_blitf_u_mode, g_blitf_u_size, g_blitf_u_ratio, g_blitf_u_clamp;
+static int g_output_filter = 0;
+// Anisotropic filtering (render_set_max_anisotropy): what was asked, and what the driver allows (0 if nothing).
+static float g_aniso_wanted = 1.0f, g_aniso_max = 0.0f;
 static GLuint g_copy_fbo;
 // The morph's background: see draw_morph_background.
 static GLuint g_bg_prog;
@@ -1006,6 +1013,49 @@ out vec4 o;
 void main() { o = vec4(texture(u_src, vec2(v_uv.x, 1.0 - v_uv.y)).rgb, 1.0); }
 )";
 
+// The output filters. Where the frame has more texels than the output has pixels (a high internal scale in a small
+// window), both average the texels under each output pixel -- n x n bilinear taps spread over its footprint -- so the
+// supersampling the internal scale paid for is kept rather than thrown away by a four-tap minification. Where it has
+// fewer, area samples bilinearly, as the default does, and sharp scales by the largest whole factor with nearest
+// texels and blends only across the seams (sharp bilinear). Every tap stays inside the rect being shown, so rows of the
+// EFB below the picture never bleed into its edge.
+static const char* kBlitFilterFS = GCN_GLSL_VERSION R"(
+in vec2 v_uv;
+uniform sampler2D u_src;
+uniform int u_mode;      // 1 area, 2 sharp
+uniform vec2 u_size;     // the texture's size in texels
+uniform vec2 u_ratio;    // texels per output pixel, per axis
+uniform vec4 u_clamp;    // the rect shown, in sampling coordinates, inset by half a texel
+out vec4 o;
+vec3 tap(vec2 uv) { return texture(u_src, clamp(uv, u_clamp.xy, u_clamp.zw)).rgb; }
+void main() {
+    vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+    vec3 c;
+    if (u_ratio.x > 1.0 || u_ratio.y > 1.0) {
+        ivec2 n = ivec2(clamp(ceil(u_ratio), vec2(1.0), vec2(8.0)));
+        vec2 foot = u_ratio / u_size;
+        vec3 sum = vec3(0.0);
+        for (int y = 0; y < n.y; y++)
+            for (int x = 0; x < n.x; x++)
+                sum += tap(uv + ((vec2(x, y) + 0.5) / vec2(n) - 0.5) * foot);
+        c = sum / float(n.x * n.y);
+    } else if (u_mode == 2) {
+        vec2 texel = uv * u_size;
+        vec2 k = max(floor(1.0 / u_ratio), vec2(1.0));
+        vec2 d = fract(texel) - 0.5;
+        vec2 range = 0.5 - 0.5 / k;
+        vec2 f = (d - clamp(d, -range, range)) * k + 0.5;
+        c = tap((floor(texel) + f) / u_size);
+    } else {
+        c = tap(uv);
+    }
+    o = vec4(c, 1.0);
+}
+)";
+
+void render_set_output_filter(int filter) { g_output_filter = filter == 1 || filter == 2 ? filter : 0; }
+void render_set_max_anisotropy(float n) { g_aniso_wanted = n > 1.0f ? n : 1.0f; }
+
 void render_init(int internal_scale) {
     g_scale = internal_scale < 1 ? 1
                                  : (internal_scale > kMaxInternalScale ? kMaxInternalScale
@@ -1057,10 +1107,21 @@ void render_init(int internal_scale) {
         // many threads build programs; ANGLE uses as many as it likes unless told otherwise.
         GLint n = 0;
         glGetIntegerv(GL_NUM_EXTENSIONS, &n);
-        bool parallel = false;
-        for (GLint i = 0; i < n && !parallel; i++) {
+        bool parallel = false, aniso = false;
+        for (GLint i = 0; i < n; i++) {
             const char* e = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
-            parallel = e && (!strcmp(e, "GL_KHR_parallel_shader_compile") || !strcmp(e, "GL_ARB_parallel_shader_compile"));
+            if (!e) continue;
+            if (!strcmp(e, "GL_KHR_parallel_shader_compile") || !strcmp(e, "GL_ARB_parallel_shader_compile")) parallel = true;
+            if (!strcmp(e, "GL_EXT_texture_filter_anisotropic") || !strcmp(e, "GL_ARB_texture_filter_anisotropic")) aniso = true;
+        }
+        // The EXT and ARB (core in 4.6) enums are the same: GL_MAX_TEXTURE_MAX_ANISOTROPY is 0x84FF.
+        if (aniso && g_aniso_wanted > 1.0f) {
+            GLfloat most = 0.0f;
+            glGetFloatv(0x84FF, &most);
+            g_aniso_max = most;
+            fprintf(stderr, "[textures] anisotropic filtering up to %gx\n", (double)std::min(g_aniso_wanted, most));
+        } else if (g_aniso_wanted > 1.0f) {
+            fprintf(stderr, "[textures] no anisotropic filtering on this driver\n");
         }
         bool want = g_async_wanted;
         if (const char* v = getenv("GCN_ASYNC_SHADERS")) want = atoi(v) != 0;
@@ -1131,6 +1192,15 @@ void render_init(int internal_scale) {
     g_blit_prog = link(cvs, compile(GL_FRAGMENT_SHADER, kBlitFS));
     g_blit_u_src = glGetUniformLocation(g_blit_prog, "u_src");
     g_blit_u_rect = glGetUniformLocation(g_blit_prog, "u_rect");
+    if (g_output_filter) {
+        g_blitf_prog = link(cvs, compile(GL_FRAGMENT_SHADER, kBlitFilterFS));
+        g_blitf_u_src = glGetUniformLocation(g_blitf_prog, "u_src");
+        g_blitf_u_rect = glGetUniformLocation(g_blitf_prog, "u_rect");
+        g_blitf_u_mode = glGetUniformLocation(g_blitf_prog, "u_mode");
+        g_blitf_u_size = glGetUniformLocation(g_blitf_prog, "u_size");
+        g_blitf_u_ratio = glGetUniformLocation(g_blitf_prog, "u_ratio");
+        g_blitf_u_clamp = glGetUniformLocation(g_blitf_prog, "u_clamp");
+    }
     glGenVertexArrays(1, &g_copy_vao);
     glGenFramebuffers(1, &g_copy_fbo);
     {
@@ -1324,9 +1394,19 @@ static void upload_texture(const TexData& t, bool from_pbo = false, size_t pbo_o
     }
 }
 
+// Samplers with anisotropic filtering (render_set_max_anisotropy), kept apart from the rest by the whole of both mode
+// words: only a texture decoded with its mip levels takes one, never an EFB copy.
+static std::unordered_map<uint64_t, GLuint> g_aniso_samplers;
+
 static GLuint get_sampler(uint32_t mode0, uint32_t mode1, uint32_t levels) {
+    const bool aniso = g_aniso_max > 1.0f && levels > 1 && ((mode0 >> 5) & 4) && ((mode0 >> 5) & 3);
+    if (aniso) {
+        const uint64_t k = (uint64_t)mode0 | (uint64_t)mode1 << 32;
+        auto a = g_aniso_samplers.find(k);
+        if (a != g_aniso_samplers.end()) return a->second;
+    }
     uint32_t key = (mode0 & 0x3FFFFF) ^ (mode1 << 22) ^ (levels << 30);
-    auto it = g_samplers.find(key);
+    auto it = aniso ? g_samplers.end() : g_samplers.find(key);
     if (it != g_samplers.end()) return it->second;
     GLuint s;
     glGenSamplers(1, &s);
@@ -1347,6 +1427,11 @@ static GLuint get_sampler(uint32_t mode0, uint32_t mode1, uint32_t levels) {
     set_lod_bias(s, bias / 32.0f);
     glSamplerParameterf(s, GL_TEXTURE_MIN_LOD, (mode1 & 0xFF) / 16.0f);
     glSamplerParameterf(s, GL_TEXTURE_MAX_LOD, ((mode1 >> 8) & 0xFF) / 16.0f);
+    if (aniso) {
+        glSamplerParameterf(s, 0x84FE, std::min(g_aniso_wanted, g_aniso_max));   // GL_TEXTURE_MAX_ANISOTROPY
+        g_aniso_samplers[(uint64_t)mode0 | (uint64_t)mode1 << 32] = s;
+        return s;
+    }
     g_samplers[key] = s;
     return s;
 }
@@ -2505,8 +2590,10 @@ static uint32_t g_present_count;
 // channel, in 8x4 tiles; the two-byte ones (IA8, RG8, GB8, and Z16 and Z16L as the last
 // two) are read back as IA8, alpha then intensity, in 4x4 tiles. A depth copy into the
 // colour formats is not encoded.
-static void copy_writeback(const EfbCopyCmd& c) {
-    const uint32_t fmt = c.format & 0xF, w = c.dst_w, h = c.dst_h, s = (uint32_t)g_scale;
+// `scale` is the texels per hardware pixel of the copy being read: the internal scale, or 1
+// for a copy made from the native redraw (native_writeback).
+static void copy_writeback(const EfbCopyCmd& c, int scale) {
+    const uint32_t fmt = c.format & 0xF, w = c.dst_w, h = c.dst_h, s = (uint32_t)scale;
     const bool one_byte = fmt == 1 || (fmt >= 7 && fmt <= 10);
     const bool two_byte = fmt == 3 || fmt == 11 || fmt == 12;
     const bool colour = fmt == 4 || fmt == 5 || fmt == 6;
@@ -2559,7 +2646,9 @@ static void copy_writeback(const EfbCopyCmd& c) {
     copy_writeback_done(c.writeback_ticket, std::move(encoded));
 }
 
-static void do_efb_copy(const EfbCopyCmd& c) {
+// `writeback_here` false: the copy's write-back has been made already, from the native
+// redraw (native_writeback), and this makes only the texture the GPU samples.
+static void do_efb_copy(const EfbCopyCmd& c, bool writeback_here = true) {
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     set_logic_op_off();
@@ -2607,7 +2696,7 @@ static void do_efb_copy(const EfbCopyCmd& c) {
         glUniform1i(g_copy_u_mode, (int)c.format | (c.depth ? 32 : 0));
         glBindVertexArray(g_copy_vao);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        if (c.writeback) copy_writeback(c);
+        if (c.writeback && writeback_here) copy_writeback(c, g_scale);
         // GCN_COPYDUMP=<dir> with GCN_DRAWLOG=<frame>: every texture copy made in that
         // frame is written out as it was produced, twice -- its colour, and its alpha
         // as grey -- named by the frame, the copy's order in it and its texture id.
@@ -2716,13 +2805,26 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, 
     int vw = w, vh = w * 3 / 4;
     if (vh > h) { vh = h; vw = h * 4 / 3; }
     glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
-    glUseProgram(g_blit_prog);
+    float rect[4] = {(float)rx / tex_w, (float)(ry + rh) / tex_h, (float)(rx + rw) / tex_w, (float)ry / tex_h};
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, src_tex);
     glBindSampler(0, 0);
-    glUniform1i(g_blit_u_src, 0);
-    float rect[4] = {(float)rx / tex_w, (float)(ry + rh) / tex_h, (float)(rx + rw) / tex_w, (float)ry / tex_h};
-    glUniform4fv(g_blit_u_rect, 1, rect);
+    if (g_blitf_prog && vw > 0 && vh > 0) {
+        // The texture holds the frame at the internal scale.
+        const float sw = (float)(tex_w * g_scale), sh = (float)(tex_h * g_scale);
+        glUseProgram(g_blitf_prog);
+        glUniform1i(g_blitf_u_src, 0);
+        glUniform4fv(g_blitf_u_rect, 1, rect);
+        glUniform1i(g_blitf_u_mode, g_output_filter);
+        glUniform2f(g_blitf_u_size, sw, sh);
+        glUniform2f(g_blitf_u_ratio, (float)(rw * g_scale) / (float)vw, (float)(rh * g_scale) / (float)vh);
+        // In sampling coordinates (y flipped as the shader reads it), inset by half a texel.
+        glUniform4f(g_blitf_u_clamp, rect[0] + 0.5f / sw, 1.0f - rect[1] + 0.5f / sh, rect[2] - 0.5f / sw, 1.0f - rect[3] - 0.5f / sh);
+    } else {
+        glUseProgram(g_blit_prog);
+        glUniform1i(g_blit_u_src, 0);
+        glUniform4fv(g_blit_u_rect, 1, rect);
+    }
     glBindVertexArray(g_copy_vao);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(g_vao);
@@ -4130,6 +4232,190 @@ static void upload_textures(const Batch& b) {
     for (auto& t : b.new_textures) upload_texture(*t);
 }
 
+// Write-backs read at the hardware's resolution (set_copy_writeback_native in gx.h).
+//
+// The EFB is drawn at the internal scale, and a copy of it is read back one texel per hardware
+// pixel; which texel stands for the pixel depends on the scale, so ids a game draws into the
+// frame and reads back with the CPU differ along the edges of what they mark from one scale to
+// the next. Instead, at a write-back copy, the draws that made what it copies are drawn again
+// into a target of the hardware's own size, with the scale set to 1 for them -- viewport,
+// scissor, point size and the z freeze plane all follow it -- and the copy is made from that.
+//
+// What they start from is the last clear that covered the copy's rect in colour, alpha and
+// depth: a clearing copy earlier in the batch, or one from an earlier batch (a frame on the
+// console starts from the clear its predecessor's display copy made). What a batch carries to
+// the next is its base -- its last full clear at least as large as the one carried -- and,
+// when anything follows the base (draws, or smaller or partial clears: a batch can end after
+// the next frame has begun, or after a render to texture cleared its corner), that tail drawn
+// into the native target as the batch ends (g_native_drawn); the next batch goes on from what
+// the target holds. Clears in between are made again in their own rects. With no covering
+// clear the copy is read at the scale, as without this: said once, and with GCN_COPYLOG each
+// time with what was carried.
+// Copies in between that do not clear are not made again: a draw in the range sampling one
+// sees it as it stands at the write-back.
+struct NativeClear {
+    bool valid = false;
+    uint32_t x = 0, y = 0, w = 0, h = 0;
+    bool color = false, alpha = false, z = false;
+    uint32_t rgba = 0, zv = 0;
+};
+static NativeClear native_clear_of(const EfbCopyCmd& c) {
+    NativeClear n;
+    n.valid = true;
+    n.x = c.src_x; n.y = c.src_y; n.w = c.src_w; n.h = c.src_h;
+    n.color = c.clear_color; n.alpha = c.clear_alpha; n.z = c.clear_z;
+    n.rgba = c.clear_rgba; n.zv = c.clear_z_value;
+    return n;
+}
+// The last clear of the batches before this one; with g_native_drawn, the native target also
+// holds what was drawn after it up to the end of the last batch.
+static NativeClear g_native_carry;
+static bool g_native_drawn = false;
+// GCN_COPYLOG counts, printed every 600 frames that had any: write-backs read from the
+// redraw, write-backs read at the scale for want of a covering clear, and batch ends whose
+// trailing draws were drawn into the native target.
+static uint32_t g_native_n_redraw, g_native_n_scaled, g_native_n_tails;
+static GLuint g_native_fbo, g_native_color, g_native_depth, g_native_copy_tex;
+static uint32_t g_native_copy_w, g_native_copy_h;
+
+static void native_targets() {
+    if (g_native_fbo) return;
+    glGenTextures(1, &g_native_color);
+    glBindTexture(GL_TEXTURE_2D, g_native_color);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, EFB_W, EFB_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenTextures(1, &g_native_depth);
+    glBindTexture(GL_TEXTURE_2D, g_native_depth);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, EFB_W, EFB_H, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glGenFramebuffers(1, &g_native_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_native_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_native_color, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g_native_depth, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fatal("native write-back framebuffer incomplete");
+    glGenTextures(1, &g_native_copy_tex);
+}
+
+// A clear into the native target, in its rect (or all of it), as do_efb_copy clears the EFB.
+static void native_clear(const NativeClear& n, bool whole) {
+    glDisable(GL_SCISSOR_TEST);
+    if (!whole) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor((GLint)n.x, (GLint)(EFB_H - n.y - n.h), (GLsizei)n.w, (GLsizei)n.h);
+    }
+    GLbitfield bits = 0;
+    glColorMask(n.color, n.color, n.color, n.alpha);
+    if (n.color || n.alpha) bits |= GL_COLOR_BUFFER_BIT;
+    if (n.z) { bits |= GL_DEPTH_BUFFER_BIT; glDepthMask(GL_TRUE); }
+    glClearColor(((n.rgba >> 24) & 0xFF) / 255.0f, ((n.rgba >> 16) & 0xFF) / 255.0f, ((n.rgba >> 8) & 0xFF) / 255.0f,
+                 (n.rgba & 0xFF) / 255.0f);
+    clear_depth(n.zv / 16777215.0f);
+    if (bits) glClear(bits);
+    glColorMask(1, 1, 1, 1);
+    glDisable(GL_SCISSOR_TEST);
+}
+
+static bool native_covers(const NativeClear& n, const EfbCopyCmd& c) {
+    return n.valid && n.color && n.alpha && n.z && n.x <= c.src_x && n.y <= c.src_y &&
+           n.x + n.w >= c.src_x + c.src_w && n.y + n.h >= c.src_y + c.src_h;
+}
+
+// Draws b.cmds[from, to) again into the native target, as the flat pass drew them (the same
+// draws left out), and leaves the EFB bound as it was. With clear_first the target starts from
+// `start`; without, from what it holds.
+static void native_redraw(Batch& b, size_t from, size_t to, const NativeClear& start,
+                          const std::vector<uint8_t>* leave_out, bool clear_first) {
+    native_targets();
+    const int scale = g_scale;
+    float zplane[4];
+    memcpy(zplane, g_zplane, sizeof(zplane));
+    memset(g_zplane, 0, sizeof(g_zplane));
+    g_scale = 1;
+    gl_state_invalidate();
+    uniforms_invalidate();   // the point size is in EFB pixels
+    glBindFramebuffer(GL_FRAMEBUFFER, g_native_fbo);
+    glViewport(0, 0, EFB_W, EFB_H);
+    if (clear_first) native_clear(start, true);
+    glBindVertexArray(g_vao);
+    uint32_t cur_state = UINT32_MAX;
+    int cur_prim = -1;
+    for (size_t ci = from; ci < to; ci++) {
+        const Cmd& c = b.cmds[ci];
+        if (c.type == CmdType::EfbCopy) {
+            if (c.copy.clear) {
+                native_clear(native_clear_of(c.copy), false);
+                cur_state = UINT32_MAX;
+                gl_state_invalidate();
+            }
+            continue;
+        }
+        if (c.type != CmdType::Draw) continue;
+        if (!g_hide.empty() && g_hide[ci]) continue;
+        if (leave_out && (*leave_out)[ci]) continue;
+        const bool zfreeze = (b.states[c.state].bp[0x00] >> 19) & 1;
+        if (!zfreeze) zfreeze_plane(b, c, g_zplane);
+        if (c.state != cur_state || c.prim != cur_prim) {
+            apply_state(b.states[c.state], c.prim);
+            cur_state = c.state;
+            cur_prim = c.prim;
+        } else if (zfreeze && g_applied.pr && g_applied.pr->u_zplane >= 0) {
+            glUniform4fv(g_applied.pr->u_zplane, 1, g_zplane);
+        }
+        draw_cmd(b, c);
+    }
+    g_scale = scale;
+    memcpy(g_zplane, zplane, sizeof(zplane));
+    gl_state_invalidate();
+    uniforms_invalidate();
+    glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
+    glViewport(0, 0, EFB_W * g_scale, EFB_H * g_scale);
+}
+
+// The write-back of copy `c`, made from the native target with the copy program, at 1:1.
+static void native_writeback(const EfbCopyCmd& c) {
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    set_logic_op_off();
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    g_gl_cull = 0;
+    glColorMask(1, 1, 1, 1);
+    glBindTexture(GL_TEXTURE_2D, g_native_copy_tex);
+    if (g_native_copy_w != c.dst_w || g_native_copy_h != c.dst_h) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)c.dst_w, (GLsizei)c.dst_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        g_native_copy_w = c.dst_w;
+        g_native_copy_h = c.dst_h;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, g_copy_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_native_copy_tex, 0);
+    glViewport(0, 0, (GLsizei)c.dst_w, (GLsizei)c.dst_h);
+    glUseProgram(g_copy_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, g_native_color);
+    glBindSampler(0, 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, g_native_depth);
+    glBindSampler(1, 0);
+    glUniform1i(g_copy_u_src, 0);
+    glUniform1i(g_copy_u_depth, 1);
+    float rect[4] = {(float)c.src_x / EFB_W, (float)c.src_y / EFB_H, (float)(c.src_x + c.src_w) / EFB_W,
+                     (float)(c.src_y + c.src_h) / EFB_H};
+    glUniform4fv(g_copy_u_rect, 1, rect);
+    glUniform1i(g_copy_u_mode, (int)c.format | (c.depth ? 32 : 0));
+    glBindVertexArray(g_copy_vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    copy_writeback(c, 1);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
+    glViewport(0, 0, EFB_W * g_scale, EFB_H * g_scale);
+    glBindVertexArray(g_vao);
+    gl_state_invalidate();
+}
+
 // Runs a batch into the EFB the way the hardware would. With do_present false the final
 // scanout is skipped but everything else -- including every render-to-texture copy -- still
 // happens, which is how the stereo path obtains the textures its eye passes sample.
@@ -4138,6 +4424,18 @@ static void upload_textures(const Batch& b) {
 static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>* leave_out, bool again) {
     const auto t_start = std::chrono::steady_clock::now();
     double ms_tex = 0.0, ms_vbo = 0.0, ms_copy = 0.0;
+    // The clear the batches before this one ended with (see native_redraw); a batch drawn
+    // again starts from the same one.
+    static NativeClear native_carry_in;
+    static bool native_drawn_in;
+    if (!again) {
+        native_carry_in = g_native_carry;
+        native_drawn_in = g_native_drawn;
+    }
+    const bool native_wb = g_scale > 1 && copy_writeback_native();
+    // How far the native target holds this batch: b.cmds[native_from, native_upto) drawn on
+    // the start native_from names (see native_redraw), or nothing (native_upto SIZE_MAX).
+    size_t native_from = SIZE_MAX, native_upto = SIZE_MAX;
     if (!again) {
         g_render_frame++;
         const size_t n_dead = g_dead_pending.size();
@@ -4482,7 +4780,64 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
             if (log_copies)
                 fprintf(stderr, "[copy] after draw %d: %ux%u from %u,%u to %08X tex %u fmt %X%s\n", draw_index - 1, c.copy.dst_w, c.copy.dst_h,
                         c.copy.src_x, c.copy.src_y, c.copy.dest, c.copy.tex_id, c.copy.format, c.copy.to_xfb ? " (display)" : "");
-            do_efb_copy(c.copy);
+            bool written_back = false;
+            // A batch drawn again (a second eye) has handed its write-backs over already.
+            if (native_wb && c.copy.writeback && again) written_back = true;
+            if (native_wb && c.copy.writeback && !again) {
+                // The latest clearing copy before this one that covers it, else the batches'
+                // before; clears after that one are made again by native_redraw.
+                size_t from = SIZE_MAX;
+                NativeClear start;
+                for (size_t k = ci; k-- > 0;) {
+                    const Cmd& p = b.cmds[k];
+                    if (p.type != CmdType::EfbCopy || !p.copy.clear) continue;
+                    const NativeClear n = native_clear_of(p.copy);
+                    if (native_covers(n, c.copy)) {
+                        from = k + 1;
+                        start = n;
+                        break;
+                    }
+                }
+                bool clear_first = true;
+                if (from == SIZE_MAX && native_covers(native_carry_in, c.copy)) {
+                    from = 0;
+                    start = native_carry_in;
+                    clear_first = !native_drawn_in;
+                }
+                if (from != SIZE_MAX) {
+                    static bool told;
+                    if (!told) {
+                        told = true;
+                        fprintf(stderr, "[copy] write-backs are read from a redraw at scale 1 (internal scale %d)\n", g_scale);
+                    }
+                    // Another write-back from the same start goes on from where the last stopped.
+                    if (native_upto != SIZE_MAX && native_from == from)
+                        native_redraw(b, native_upto, ci, start, leave_out, false);
+                    else
+                        native_redraw(b, from, ci, start, leave_out, clear_first);
+                    native_from = from;
+                    native_upto = ci;
+                    native_writeback(c.copy);
+                    written_back = true;
+                    g_native_n_redraw++;
+                } else {
+                    g_native_n_scaled++;
+                    static const bool copylog = getenv("GCN_COPYLOG") != nullptr;
+                    if (copylog)
+                        fprintf(stderr, "[copy] f%u write-back %ux%u at %u,%u read at the scale: no clear covers it (carried: %s %ux%u at %u,%u, c%d a%d z%d%s)\n",
+                                g_render_frame, c.copy.dst_w, c.copy.dst_h, c.copy.src_x, c.copy.src_y,
+                                native_carry_in.valid ? "clear" : "none", native_carry_in.w, native_carry_in.h, native_carry_in.x,
+                                native_carry_in.y, native_carry_in.color, native_carry_in.alpha, native_carry_in.z,
+                                native_drawn_in ? ", drawn on" : "");
+                    static bool told;
+                    if (!told) {
+                        told = true;
+                        fprintf(stderr, "[copy] no clear covers the write-back %ux%u at %u,%u: read at the internal scale\n",
+                                c.copy.dst_w, c.copy.dst_h, c.copy.src_x, c.copy.src_y);
+                    }
+                }
+            }
+            do_efb_copy(c.copy, !written_back);
             if (frametime_on()) ms_copy += ms_since(t_copy);
             glViewport(0, 0, EFB_W * g_scale, EFB_H * g_scale);
             cur_state = UINT32_MAX;
@@ -4503,6 +4858,73 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
         fprintf(stderr, "[rt] f%u render %6.2fms (tex %5.2f vbo %5.2f copies %5.2f)  applies %4u  programs %zu\n",
                 g_render_frame, ms_since(t_start), ms_tex, ms_vbo, ms_copy, n_apply, g_programs.size());
     apply_stats_flush("flat", g_render_frame);
+    if (!again) {
+        // What the next batch starts from: a base clear and, when anything followed it, the
+        // native target holding what did (drawn now: the commands are gone with this batch).
+        // The base is the last clear in the batch that clears colour, alpha and depth over at
+        // least the carried base's rect -- or, with none carried, the largest such clear.
+        // Smaller or partial clears after it, and draws, are the tail: a render to texture
+        // cleared after the display copy does not take the frame's base away.
+        auto full = [](const NativeClear& n) { return n.valid && n.color && n.alpha && n.z; };
+        auto contains = [](const NativeClear& o, const NativeClear& i) {
+            return o.x <= i.x && o.y <= i.y && o.x + o.w >= i.x + i.w && o.y + o.h >= i.y + i.h;
+        };
+        const bool carried = full(native_carry_in);
+        size_t base = SIZE_MAX;
+        uint64_t base_area = 0;
+        for (size_t ci = 0; ci < b.cmds.size(); ci++) {
+            const Cmd& c = b.cmds[ci];
+            if (c.type != CmdType::EfbCopy || !c.copy.clear) continue;
+            const NativeClear n = native_clear_of(c.copy);
+            if (!full(n)) continue;
+            const uint64_t area = (uint64_t)n.w * n.h;
+            if (carried ? contains(n, native_carry_in) : area >= base_area) {
+                base = ci;
+                base_area = area;
+            }
+        }
+        // Whether anything after `from` changes the EFB: a draw, or a clear.
+        auto tail_from = [&](size_t from) {
+            for (size_t ci = from; ci < b.cmds.size(); ci++) {
+                const Cmd& c = b.cmds[ci];
+                if (c.type == CmdType::Draw || (c.type == CmdType::EfbCopy && c.copy.clear)) return true;
+            }
+            return false;
+        };
+        NativeClear start;
+        bool drawn = false;
+        size_t from = SIZE_MAX;
+        bool clear_first = true;
+        if (base != SIZE_MAX) {
+            start = native_clear_of(b.cmds[base].copy);
+            from = base + 1;
+        } else if (carried) {
+            start = native_carry_in;
+            drawn = native_drawn_in;
+            from = 0;
+            clear_first = !native_drawn_in;
+        }
+        if (from != SIZE_MAX && tail_from(from)) {
+            if (native_wb) {
+                if (native_upto != SIZE_MAX && native_from == from)
+                    native_redraw(b, native_upto, b.cmds.size(), start, leave_out, false);
+                else
+                    native_redraw(b, from, b.cmds.size(), start, leave_out, clear_first);
+                drawn = true;
+                g_native_n_tails++;
+            } else {
+                start.valid = false;   // not kept up at scale 1 or with this off
+            }
+        }
+        g_native_carry = start;
+        g_native_drawn = drawn;
+        static const bool copylog = getenv("GCN_COPYLOG") != nullptr;
+        if (copylog && g_render_frame % 600 == 0 && (g_native_n_redraw || g_native_n_scaled || g_native_n_tails)) {
+            fprintf(stderr, "[copy] native write-back, frames to %u: %u from the redraw, %u at the scale, %u batch tails drawn\n",
+                    g_render_frame, g_native_n_redraw, g_native_n_scaled, g_native_n_tails);
+            g_native_n_redraw = g_native_n_scaled = g_native_n_tails = 0;
+        }
+    }
     return presented;
 }
 

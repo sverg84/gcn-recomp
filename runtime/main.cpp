@@ -6,6 +6,7 @@
 #include "input_log.h"
 #include "input_map.h"
 #include "desktop_input.h"
+#include "frontend_config.h"
 #include "gx/render_gl.h"
 #include "gx/gl.h"
 #include "hw/pad.h"
@@ -214,8 +215,12 @@ static void desktop_input_hook(const uint8_t* keys, PadState& p) {
 // The keyboard, the first game controller and controls.txt, merged into `p`: buttons are
 // added, and a stick or trigger is taken over only while it is pushed, so that they can
 // share the pad with a headset's controllers (xr_desktop.cpp).
+// The frontend's own keyboard map (FrontendConfig::keyboard_defaults), on unless the game turned it off.
+static bool g_keyboard_defaults = true;
+
 static void merge_desktop_pad(PadState& p) {
     const uint8_t* k = SDL_GetKeyboardState(nullptr);
+    if (g_keyboard_defaults) {
     if (k[SDL_SCANCODE_RETURN]) p.buttons |= PAD_START;
     if (k[SDL_SCANCODE_X]) p.buttons |= PAD_A;
     if (k[SDL_SCANCODE_Z]) p.buttons |= PAD_B;
@@ -236,6 +241,7 @@ static void merge_desktop_pad(PadState& p) {
     if (sx || sy) {
         p.stick_x = (uint8_t)(128 + sx);
         p.stick_y = (uint8_t)(128 + sy);
+    }
     }
     if (g_ctrl) {
         auto b = [&](SDL_GameControllerButton btn) { return SDL_GameControllerGetButton(g_ctrl, btn); };
@@ -325,6 +331,101 @@ static bool pump_events() {
     return running;
 }
 
+// GCN_PRESENT_DUMP=<dir>: the finished image as the window gets it -- letterboxed, scaled by the output filter --
+// which the frame dumps (taken from the EFB, before that) never show. The frame is drawn into a target of the
+// window's size and blitted to the window from there, so a hidden window is captured too. GCN_PRESENT_SIZE=WxH draws
+// at that size instead of the window's, to see a filter at a display size the window does not have.
+// GCN_PRESENT_DUMP_EVERY=N (default --dump-every, else every frame) and GCN_DUMP_RANGE=a-b pick the frames, counted
+// as the frame dumps count them.
+// GCN_PRESENT_LOG=1: every two seconds, the intervals between buffer swaps -- mean, the shortest and longest, and how
+// many ran longer than one and a half fields -- for comparing vsync modes.
+namespace present_tap {
+const char* g_dir = nullptr;
+int g_every = 1, g_lo = -1, g_hi = -1, g_fixed_w = 0, g_fixed_h = 0;
+GLuint g_fbo, g_tex;
+int g_w, g_h;
+bool g_log;
+std::vector<double> g_intervals;
+std::chrono::steady_clock::time_point g_last;
+
+void init() {
+    g_dir = getenv("GCN_PRESENT_DUMP");
+    g_log = getenv("GCN_PRESENT_LOG") != nullptr;
+    if (!g_dir) return;
+    plat_make_dirs(g_dir);
+    if (const char* e = getenv("GCN_PRESENT_DUMP_EVERY")) g_every = atoi(e);
+    else if (gx::g_dump_every > 0) g_every = gx::g_dump_every;
+    if (g_every < 1) g_every = 1;
+    if (const char* r = getenv("GCN_DUMP_RANGE")) {
+        g_lo = atoi(r);
+        const char* dash = strchr(r, '-');
+        g_hi = dash ? atoi(dash + 1) : g_lo;
+    }
+    if (const char* sz = getenv("GCN_PRESENT_SIZE")) sscanf(sz, "%dx%d", &g_fixed_w, &g_fixed_h);
+}
+
+// The size the renderer is to draw the finished frame at, and where: the capture target when capturing.
+void target(int& w, int& h) {
+    if (!g_dir) return;
+    if (g_fixed_w > 0 && g_fixed_h > 0) { w = g_fixed_w; h = g_fixed_h; }
+    if (!g_fbo || w != g_w || h != g_h) {
+        if (!g_fbo) { glGenFramebuffers(1, &g_fbo); glGenTextures(1, &g_tex); }
+        glBindTexture(GL_TEXTURE_2D, g_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_tex, 0);
+        g_w = w;
+        g_h = h;
+    }
+    gx::render_set_output_fbo(g_fbo);
+}
+
+// After a presented frame: write it if it is one to keep, and put it on the window.
+void presented(int win_w, int win_h) {
+    if (!g_dir || !g_fbo) return;
+    const int n = (int)gx::present_count();
+    if (n % g_every == 0 && (g_lo < 0 || (n >= g_lo && n <= g_hi))) {
+        std::vector<uint8_t> px((size_t)g_w * g_h * 4), rows((size_t)g_w * g_h * 4);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(0, 0, g_w, g_h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        for (int y = 0; y < g_h; y++) {
+            memcpy(&rows[(size_t)y * g_w * 4], &px[(size_t)(g_h - 1 - y) * g_w * 4], (size_t)g_w * 4);
+            for (int x = 0; x < g_w; x++) rows[((size_t)y * g_w + x) * 4 + 3] = 255;
+        }
+        char path[512];
+        snprintf(path, sizeof(path), "%s/present_%05d.png", g_dir, n);
+        write_png(path, rows.data(), g_w, g_h);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, g_w, g_h, 0, 0, win_w, win_h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+}
+
+void swapped() {
+    if (!g_log) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (g_last.time_since_epoch().count()) g_intervals.push_back(std::chrono::duration<double, std::milli>(now - g_last).count());
+    g_last = now;
+    double total = 0.0;
+    for (double d : g_intervals) total += d;
+    if (total < 2000.0) return;
+    const double field = 1000.0 / 59.94;
+    double lo = 1e9, hi = 0.0;
+    int late = 0;
+    for (double d : g_intervals) {
+        lo = std::min(lo, d);
+        hi = std::max(hi, d);
+        if (d > field * 1.5) late++;
+    }
+    fprintf(stderr, "[present] %zu swaps, mean %.2f ms, min %.2f, max %.2f, %d over 1.5 fields\n", g_intervals.size(),
+            total / g_intervals.size(), lo, hi, late);
+    g_intervals.clear();
+}
+}  // namespace present_tap
+
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
     // The game resetting the console starts it again in a fresh process, as a power cycle
@@ -349,7 +450,7 @@ int main(int argc, char** argv) {
     bool test_ffb = false;
     // --telemetry[=host:port]: the game's motion to a motion platform (telemetry.h).
     const char* telemetry_to = getenv("GCN_TELEMETRY");
-    int scale = 2;
+    int scale = 0;   // 0: not on the command line (the game's choice, else 2)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--log-all")) for (auto& e : g_log_enabled) e = true;
         else if (!strncmp(argv[i], "--log=", 6)) {
@@ -449,12 +550,28 @@ int main(int argc, char** argv) {
 #endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_HAPTIC) != 0) fatal("SDL_Init: %s", SDL_GetError());
     input_map_load(controls);
+    // The game's choice of the frontend's options (frontend_config.h); the command line wins where it says.
+    desktop::FrontendConfig fcfg;
+    const desktop::FrontendConfigHook fhook = desktop::frontend_config_hook();
+    if (fhook) fhook(fcfg);
+    g_keyboard_defaults = fcfg.keyboard_defaults;
+    if (fcfg.fullscreen == 1) fullscreen = true;
+    const int fdisplay = fcfg.display >= 0 && fcfg.display < SDL_GetNumVideoDisplays() ? fcfg.display : -1;
+    if (scale == 0) scale = fcfg.internal_scale;
+    if (scale < 0) {
+        // Auto: the smallest scale at which the game's frame (448 rows of a 4:3 picture) is as tall as the display.
+        SDL_Rect db;
+        scale = SDL_GetDisplayBounds(fdisplay >= 0 ? fdisplay : 0, &db) == 0 ? (db.h + 447) / 448 : 2;
+        scale = std::clamp(scale, 1, gx::kMaxInternalScale);
+    }
+    if (scale == 0) scale = 2;
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     const bool gl_debug = getenv("GCN_GL_DEBUG") != nullptr;
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG |
                                                   (gl_debug ? SDL_GL_CONTEXT_DEBUG_FLAG : 0));
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    SDL_Window* win = SDL_CreateWindow(GCN_APP_LABEL, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+    const int wpos = fdisplay >= 0 ? (int)SDL_WINDOWPOS_CENTERED_DISPLAY(fdisplay) : (int)SDL_WINDOWPOS_CENTERED;
+    SDL_Window* win = SDL_CreateWindow(GCN_APP_LABEL, wpos, wpos,
                                        1280, 960, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
                                        SDL_WINDOW_HIDDEN);
     if (!win) fatal("SDL_CreateWindow: %s", SDL_GetError());
@@ -482,7 +599,12 @@ int main(int argc, char** argv) {
         "  offers legacy OpenGL (\"GDI Generic\" 1.1, typical for a VM with no GL driver),\n"
         "  install a GL implementation that provides it -- see docs/dev/graphics.md.";
     if (!ctx) fatal("SDL_GL_CreateContext: %s\n%s", SDL_GetError(), kGLHelp);
-    SDL_GL_SetSwapInterval(0);
+    // Vsync as the game chose: off unless asked. Adaptive falls back to plain vsync where the driver has none.
+    int swap = fcfg.swap_interval < -1 ? -1 : (fcfg.swap_interval > 1 ? 1 : fcfg.swap_interval);
+    if (SDL_GL_SetSwapInterval(swap) != 0 && swap == -1) {
+        swap = 1;
+        SDL_GL_SetSwapInterval(swap);
+    }
     // A legacy driver still "loads": it resolves the GL 1.1 exports and leaves every
     // 2.0+ entry point null, so check the version before handing off to the renderer.
     int glver = gl_load_with(SDL_GL_GetProcAddress);
@@ -507,10 +629,20 @@ int main(int argc, char** argv) {
         plat_exit_now(rc);
     }
 #endif
+    gx::render_set_output_filter(fcfg.output_filter);
+    gx::render_set_max_anisotropy(fcfg.anisotropy);
     gx::render_init(scale);
+    if (fhook) {
+        static const char* kFilters[] = {"bilinear", "area", "sharp"};
+        fprintf(stderr, "[frontend] scale %d, %s, display %d, vsync %s, output %s, anisotropy %g, keyboard map %s\n", scale,
+                fullscreen ? "fullscreen" : "windowed", fdisplay, swap == 0 ? "off" : (swap == 1 ? "on" : "adaptive"),
+                kFilters[fcfg.output_filter >= 0 && fcfg.output_filter <= 2 ? fcfg.output_filter : 0], fcfg.anisotropy,
+                g_keyboard_defaults ? "on" : "off");
+    }
     if (g_eye_mode) eye_init();
     if (first_person) gx::render_set_first_person(true);
     if (gx::g_dump_dir) plat_make_dirs(gx::g_dump_dir);
+    present_tap::init();
 
     audio_open();
 
@@ -526,6 +658,8 @@ int main(int argc, char** argv) {
         update_pad();
         int dw, dh;
         SDL_GL_GetDrawableSize(win, &dw, &dh);
+        const int win_w = dw, win_h = dh;
+        present_tap::target(dw, dh);
         gx::render_set_window_size(dw, dh);
         auto b = gx::take_batch(4);
         if (!b) continue;
@@ -570,6 +704,7 @@ int main(int argc, char** argv) {
             presented = gx::render_execute(*b);
         }
         if (presented) {
+            present_tap::presented(win_w, win_h);
             // macOS (GL on Metal) only presents correctly with the window framebuffer bound.
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             if (record::active()) {
@@ -578,6 +713,7 @@ int main(int argc, char** argv) {
                 record::frame(0, rw, rh);
             }
             SDL_GL_SwapWindow(win);
+            present_tap::swapped();
             frames++;
             auto now = std::chrono::steady_clock::now();
             double secs = std::chrono::duration<double>(now - t0).count();

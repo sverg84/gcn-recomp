@@ -103,6 +103,30 @@ a log.
 presented frame as a PNG. `GCN_DUMP_RANGE=a-b` restricts that to a window of frames.
 `--headless` runs the guest with no renderer at all.
 
+A frame dump is the EFB (or the assembled XFB) at the internal scale, read before the frame is
+put on the window, so what the presentation does -- the 4:3 letterbox, the output filter
+(`render_set_output_filter`), vsync -- never shows in one. `GCN_PRESENT_DUMP=DIR` writes the
+finished image as the window gets it instead, `present_NNNNN.png`, numbered as the frame dumps
+are. The frame is then drawn into a target of the window's size and blitted to the window from
+there, so a hidden window is captured too. `GCN_PRESENT_SIZE=WxH` draws at that size rather than
+the window's, to see a filter at a display size the window does not have. The frames are every
+`GCN_PRESENT_DUMP_EVERY`-th (default `--dump-every`, else all), within `GCN_DUMP_RANGE`.
+
+`GCN_PRESENT_LOG=1` prints, every two seconds, the intervals between buffer swaps: how many,
+their mean, the shortest and longest, and how many ran past one and a half fields. That is the
+measure for comparing swap intervals (`FrontendConfig::swap_interval`): with vsync off a swap
+follows each frame as soon as it is drawn; with it on, at the display's refresh.
+
+## The frontend's options
+
+A game project chooses the desktop frontend's options with one hook,
+`desktop::set_frontend_config_hook` (`frontend_config.h`), called once after SDL starts and
+before the window is made: the internal scale (or `-1`, from the display's height), fullscreen,
+the display, the swap interval (off, on, adaptive), the output filter, texture anisotropy, and
+whether the frontend's built-in keyboard map onto the pad applies. Every field starts at the
+behaviour the frontend had before the hook, and `--scale` and `--fullscreen` still win. When a
+game installs the hook, a `[frontend]` line says what was chosen.
+
 ## Recording a movie
 
 `--record=<file>` makes a movie of what the window shows -- in a headset (`--vr`) that is
@@ -430,7 +454,7 @@ use, which every lookup prolonged.
   before it, or a count that does not move between copies, means the draws never
   reached the parser. It also prints each copy written back to RAM
   (`gx::set_copy_writeback`) as the guest thread lands it, or drops it because the game no
-  longer wants it, with how many of its bytes are not zero.
+  longer wants it, with how many of its bytes are not zero and a hash of them (to compare runs copy by copy).
 - The draw log's verbose form (`GCN_DRAWLOG_VERBOSE=1`) also prints the pixel format and
   each bound map's mode register (wrap, filters, LOD bias) and image format; for an EFB
   copy, the format it was copied in and whether it is read through a palette
@@ -496,7 +520,11 @@ so the variants never mix with the real ones).
 - `GCN_TOKLOG=1` prints every PE token as it is signalled, and every draw-done (finish)
   as it is raised and acknowledged, with a note when one is raised while the last is
   still pending.
-- `GCN_COPYLOG=1` logs EFB copies; `GCN_GXSTATS=1` prints per-frame GX counts.
+- `GCN_COPYLOG=1` logs EFB copies, ending each line with what a clearing copy clears (`clears=`
+  `c` colour, `a` alpha, `z` depth, from the update enables); `GCN_GXSTATS=1` prints per-frame GX counts.
+- `GCN_COPY_NATIVE=0` or `1` overrides the game's choice of where copy write-backs are read
+  from: the copy at the internal scale (0), or a redraw at the hardware's resolution (1).
+  See "Write-backs at the hardware's resolution" in `graphics.md`.
 - `--sample` reports once a second which guest functions each guest thread is in, by
   walking the guest's own stack; names come from the game's `symbols.txt`.
 - Build with `-DGCN_TRACE_CALLS=ON` to keep a real guest call stack, printed by the crash

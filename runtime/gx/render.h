@@ -179,6 +179,8 @@ struct EfbCopyCmd {
 // asked for.
 void copy_writeback_done(uint32_t ticket, std::vector<uint8_t>&& bytes);
 extern std::atomic<bool> g_renderer_writes_back;
+// Whether write-backs are read from a redraw at scale 1 (set_copy_writeback_native in gx.h).
+bool copy_writeback_native();
 
 struct Cmd {
     CmdType type;

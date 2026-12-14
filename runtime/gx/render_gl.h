@@ -52,6 +52,17 @@ void render_set_internal_scale(int scale);
 
 void render_set_window_size(int w, int h);
 
+// How the finished frame is scaled to the output (set before render_init): 0 bilinear, one tap per output pixel (the
+// default, as it always was); 1 area, which averages every texel under an output pixel when the frame is larger than
+// the output, so a high internal scale is resolved as supersampling; 2 sharp, area when larger and, when smaller,
+// the largest whole-number scale with nearest texels, blended only across the seams.
+void render_set_output_filter(int filter);
+
+// The most anisotropic filtering a texture is sampled with (set before render_init); 1, the default, is none. Only
+// decoded textures sampled with mipmaps and a linear minification take it -- never an EFB copy or a palette -- and
+// only where the driver has the extension (core in GL 4.6).
+void render_set_max_anisotropy(float n);
+
 // Redirect the finished frame somewhere other than the window framebuffer, e.g. a VR
 // swapchain image. 0 restores the default.
 void render_set_output_fbo(unsigned fbo);
