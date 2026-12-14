@@ -7,6 +7,7 @@
 #include "render_gl.h"
 #include "shadergen.h"
 #include "gl.h"
+#include "../platform.h"
 #include <algorithm>
 #include <chrono>
 #include <unordered_map>
@@ -64,6 +65,7 @@ struct UniformShadow {
     uint32_t gen = 0, view_gen = 0;
     float proj[7];
     uint8_t view_space, background, foreground, fg_layer, hud_layer, flat3d, screen, frame_screen, restore, facing;
+    uint8_t moved;             // drawn through a display-rate redraw's moved camera (render_redraw)
     float hud_push;
     float viewport[6];
     uint32_t scissor_off;      // bp[0x59]
@@ -236,6 +238,14 @@ static float g_morph = 1.0f;
 // stands beside the game's camera, 0 for the plain flat frame, and half the width of the
 // panel the pair is shown on, both in game units.
 static float g_flat_eye = 0.0f, g_flat_halfw = 1.0f;
+// A display-rate redraw (render_redraw): inside its pass, a draw that moves with the camera
+// (g_cur_moved, set per state by the pass) is drawn through g_redraw_view, a rigid move of the
+// view space its vertices arrived in, put in front of the game's projection: 1 the whole move, 2
+// its turn alone (a background at infinity, render_set_redraw_background_band).
+static bool g_redraw_active = false;
+static uint8_t g_cur_moved = 0;
+static float g_redraw_view[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+static float g_redraw_turn[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 static float g_panel_band = 0.0f;   // render_set_panel_band
 static float g_panel[16];
 // Whether the vertex shader can write clip distances, which is what crops the morph.
@@ -1987,7 +1997,8 @@ static void apply_state(const PixelState& st, int prim) {
                            st.view_space == u.view_space && background == u.background &&
                            foreground == u.foreground && fg_layer == u.fg_layer && hud_layer == u.hud_layer &&
                            flat3d == u.flat3d && screen == u.screen && frame_screen == u.frame_screen && facing == u.facing && !restore && !u.restore &&
-                           push == u.hud_push && (!flat3d || memcmp(st.viewport, u.viewport, sizeof(st.viewport)) == 0);
+                           push == u.hud_push && (!flat3d || memcmp(st.viewport, u.viewport, sizeof(st.viewport)) == 0) &&
+                           (g_redraw_active ? g_cur_moved : 0) == u.moved;
     // Note: a draw sampling a copy of the whole frame (the water surface is one) must
     // stay in the world, however tempting its screen-space origin makes the overlay path
     // look. Sending the water through it put the water, and the racer baked into the
@@ -2141,6 +2152,13 @@ static void apply_state(const PixelState& st, int prim) {
             Q[8] -= g_flat_eye / g_flat_halfw;
             glUniformMatrix4fv(pr.u_proj, 1, GL_FALSE, Q);
             glUniform1i(pr.u_vr, 0);
+        } else if (g_redraw_active && g_cur_moved) {
+            // A display-rate redraw: the vertices are in the view space of the camera the game
+            // drew from, and are moved into the newer camera's before the game's projection.
+            float Q[16];
+            mat4_mul(P, g_cur_moved == 2 ? g_redraw_turn : g_redraw_view, Q);
+            glUniformMatrix4fv(pr.u_proj, 1, GL_FALSE, Q);
+            glUniform1i(pr.u_vr, 0);
         } else {
             glUniformMatrix4fv(pr.u_proj, 1, GL_FALSE, P);
             glUniform1i(pr.u_vr, 0);
@@ -2162,6 +2180,7 @@ static void apply_state(const PixelState& st, int prim) {
         u.restore = restore;
         u.facing = facing;
         u.hud_push = push;
+        u.moved = g_redraw_active ? g_cur_moved : 0;
     }
     // Per state, whatever the projection: see g_frame_grad.
     if (frame_screen && g_cur_uvgrad && pr.u_uvgrad >= 0) glUniform4fv(pr.u_uvgrad, 8, g_cur_uvgrad);
@@ -4944,10 +4963,610 @@ static void panel_hide(const Batch& b) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Display-rate redraw (render_set_redraw): a frame between two of the game's, drawn from the
+// last batch with the camera moved. See "Display-rate redraw" in docs/graphics.md.
+//
+// The batch has been drawn once already, as the game drew it (render_execute: its copies, its
+// write-backs, its frame dump). A redraw draws it again into targets of its own, so that the
+// EFB, the copies' textures and everything the guest reads back stay exactly as that drawing
+// left them:
+//  - its own EFB, started from a snapshot of the EFB as the batch found it;
+//  - its own texture for each copy the batch makes, so that a copy the next batch samples
+//    before making it again is still the one the game's own drawing made;
+//  - for a copy the batch samples before it makes it again (a feedback effect), a snapshot of
+//    that texture as the batch found it, which the redraw samples until it has made its own;
+//  - no write-backs.
+// A draw moves with the camera unless it is orthographic, placed in view space by the game
+// (PixelState::view_space), in a depth band the game says stays with the camera
+// (render_set_redraw_fixed_band), or one the game's filter names (render_set_redraw_filter).
+static bool g_redraw_on = false;
+static float g_redraw_fixed_band = 0.0f;
+static float g_redraw_background_band = 0.0f;
+static RedrawFilter g_redraw_filter = nullptr;
+struct RedrawTarget { GLuint fbo = 0, color = 0, depth = 0; int scale = 0; };
+static RedrawTarget g_rd_start, g_rd_work;
+struct RedrawTex { GlTex pre{}, work{}; int scale = 0; bool has_pre = false; bool has_work = false; };
+static std::unordered_map<uint32_t, RedrawTex> g_rd_tex;
+static std::vector<uint32_t> g_rd_feedback;   // copy ids the last batch sampled before making them
+static std::vector<uint8_t> g_rd_moved;       // per state of the last batch: moves with the camera
+static bool g_rd_ready = false;               // the last batch presented and can be redrawn
+static uint32_t g_rd_frame = 0;               // its presented frame number
+static uint32_t g_rd_count = 0;               // redraws of it so far
+// The camera's move from the batch before the last to the last, in the last one's view space
+// (render_redraw_camera).
+static bool g_cam_ok = false;
+static float g_cam_delta[12];
+static uint32_t g_cam_support = 0, g_cam_matched = 0;
+static bool g_cam_prev_ok = false;            // the frame before had a majority, for this move:
+static float g_cam_prev_delta[12];
+static bool g_cam_steady = false;             // the move taken carried on the frame before's
+static bool g_cam_carried = false;            // the move is the frame before's, carried over
+static bool g_cam_split = false;              // refused for want of a majority
+struct CamEntry { uint64_t key; float m[12]; uint32_t weight; bool ambiguous; };
+static std::vector<CamEntry> g_cam_prev;
+
+void render_set_redraw(bool on) { g_redraw_on = on; }
+bool render_redraw_on() { return g_redraw_on; }
+void render_set_redraw_fixed_band(float band) { g_redraw_fixed_band = band > 0.0f ? band : 0.0f; }
+void render_set_redraw_filter(RedrawFilter filter) { g_redraw_filter = filter; }
+void render_set_redraw_background_band(float from) { g_redraw_background_band = from > 0.0f ? from : 0.0f; }
+
+static void redraw_target(RedrawTarget& t) {
+    if (t.fbo && t.scale == g_scale) return;
+    if (t.fbo) {
+        glDeleteFramebuffers(1, &t.fbo);
+        glDeleteTextures(1, &t.color);
+        glDeleteTextures(1, &t.depth);
+    }
+    const GLsizei w = EFB_W * g_scale, h = EFB_H * g_scale;
+    glGenTextures(1, &t.color);
+    glBindTexture(GL_TEXTURE_2D, t.color);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenTextures(1, &t.depth);
+    glBindTexture(GL_TEXTURE_2D, t.depth);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, w, h, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glGenFramebuffers(1, &t.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.color, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, t.depth, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fatal("redraw framebuffer incomplete");
+    t.scale = g_scale;
+}
+
+// Colour and depth, the whole EFB, from one target to another.
+static void redraw_blit(GLuint from, GLuint to) {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, to);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    const GLint w = EFB_W * g_scale, h = EFB_H * g_scale;
+    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    gl_state_invalidate();
+}
+
+// A texture of the copy's size at the internal scale, as do_efb_copy makes one.
+static GlTex redraw_copy_tex(const GlTex& like) {
+    GlTex t = like;
+    glGenTextures(1, &t.tex);
+    glBindTexture(GL_TEXTURE_2D, t.tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, like.w * g_scale, like.h * g_scale, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    return t;
+}
+
+static void redraw_tex_free(RedrawTex& r) {
+    if (r.has_pre) glDeleteTextures(1, &r.pre.tex);
+    if (r.has_work) glDeleteTextures(1, &r.work.tex);
+    r.has_pre = r.has_work = false;
+}
+
+// How a state's draws move with the camera in a redraw: 0 not at all, 1 with the whole move, 2
+// with its turn alone (a background drawn at infinity).
+static uint8_t redraw_moves(const PixelState& st) {
+    if ((int)st.proj[6] != 0 || st.view_space) return 0;
+    const float band_hi = st.viewport[5] / 16777215.0f;
+    const float band_lo = (st.viewport[5] - fabsf(st.viewport[2])) / 16777215.0f;
+    if (g_redraw_fixed_band > 0.0f && band_hi <= g_redraw_fixed_band) return 0;
+    if (g_redraw_filter && g_redraw_filter(st, draw_facts(st))) return 0;
+    if (g_redraw_background_band > 0.0f && band_lo >= g_redraw_background_band) return 2;
+    return 1;
+}
+
+// A 3x4 rigid transform (GX's row-major layout) inverted.
+static void rigid_inverse(const float* m, float* out) {
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) out[r * 4 + c] = m[c * 4 + r];
+    for (int r = 0; r < 3; r++) out[r * 4 + 3] = -(out[r * 4 + 0] * m[3] + out[r * 4 + 1] * m[7] + out[r * 4 + 2] * m[11]);
+}
+// A general 3x4 affine transform inverted (a model matrix may scale). False if singular.
+static bool affine_inverse(const float* m, float* out) {
+    const float a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g = m[8], h = m[9], i = m[10];
+    const float A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+    const float det = a * A + b * B + c * C;
+    if (fabsf(det) < 1e-12f) return false;
+    const float k = 1.0f / det;
+    float inv[9] = {A * k, -(b * i - c * h) * k, (b * f - c * e) * k,
+                    B * k, (a * i - c * g) * k, -(a * f - c * d) * k,
+                    C * k, -(a * h - b * g) * k, (a * e - b * d) * k};
+    for (int r = 0; r < 3; r++) {
+        for (int cc = 0; cc < 3; cc++) out[r * 4 + cc] = inv[r * 3 + cc];
+        out[r * 4 + 3] = -(inv[r * 3] * m[3] + inv[r * 3 + 1] * m[7] + inv[r * 3 + 2] * m[11]);
+    }
+    return true;
+}
+static void affine_mul(const float* a, const float* b, float* out) {
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 4; c++)
+            out[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c];
+        out[r * 4 + 3] += a[r * 4 + 3];
+    }
+}
+
+// What a draw is recognised by from one batch to the next: its textures by content, its
+// primitive and its index count. A model drawn the same way each frame keeps it.
+static uint64_t camera_key(const Batch& b, const Cmd& c) {
+    const PixelState& st = b.states[c.state];
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix(c.count);
+    mix(c.prim);
+    mix(st.num_texgens);
+    for (int i = 0; i < 8; i++) {
+        if (!st.tex_id[i]) { mix(0); continue; }
+        mix(st.tex_is_efb[i] ? 1 : render_texture_hash(st.tex_id[i]));
+    }
+    return h;
+}
+
+// The camera's move between the batch before and this one, found from the draws that move
+// with it: a static model drawn with matrix V*M in both has V'*M * (V*M)^-1 = V'*V^-1, the
+// camera's move, whatever its own M. Each draw recognised in both batches (camera_key) votes
+// for its move, weighted by its index count; the move most of them agree on is taken. Things
+// that move on their own vote for moves of their own, which lose. No agreement -- a cut, a
+// new room, nothing recognised -- leaves no move, and a redraw is then the game's frame.
+static void camera_vote(const Batch& b) {
+    std::vector<CamEntry> cur;
+    std::unordered_map<uint64_t, size_t> at;
+    for (const Cmd& c : b.cmds) {
+        if (c.type != CmdType::Draw || c.count == 0) continue;
+        if (g_rd_moved[c.state] != 1) continue;
+        if ((size_t)c.mtx * 12 + 12 > b.mtxs.size()) continue;
+        const float* m = &b.mtxs[(size_t)c.mtx * 12];
+        const uint64_t k = camera_key(b, c);
+        auto it = at.find(k);
+        if (it == at.end()) {
+            at.emplace(k, cur.size());
+            CamEntry e{};
+            e.key = k;
+            memcpy(e.m, m, sizeof(e.m));
+            e.weight = c.count;
+            cur.push_back(e);
+        } else {
+            CamEntry& e = cur[it->second];
+            if (memcmp(e.m, m, sizeof(e.m)) != 0) e.ambiguous = true;   // the same model in two places
+            e.weight += c.count;
+        }
+    }
+    struct Vote { float d[12]; uint32_t w; };
+    std::vector<Vote> votes;
+    std::unordered_map<uint64_t, size_t> prev_at;
+    for (size_t i = 0; i < g_cam_prev.size(); i++) prev_at.emplace(g_cam_prev[i].key, i);
+    uint32_t matched = 0;
+    for (const CamEntry& e : cur) {
+        if (e.ambiguous) continue;
+        auto it = prev_at.find(e.key);
+        if (it == prev_at.end()) continue;
+        const CamEntry& p = g_cam_prev[it->second];
+        if (p.ambiguous) continue;
+        float inv[12];
+        if (!affine_inverse(p.m, inv)) continue;
+        Vote v;
+        affine_mul(e.m, inv, v.d);
+        v.w = std::min(e.weight, p.weight);
+        votes.push_back(v);
+        matched += v.w;
+    }
+    g_cam_prev = std::move(cur);
+    const bool prev_ok = g_cam_prev_ok;
+    g_cam_prev_ok = false;
+    g_cam_ok = false;
+    g_cam_steady = false;
+    g_cam_split = false;
+    g_cam_matched = matched;
+    g_cam_support = 0;
+    if (votes.empty()) return;
+    std::sort(votes.begin(), votes.end(), [](const Vote& a, const Vote& b) { return a.w > b.w; });
+    if (votes.size() > 64) votes.resize(64);
+    auto agree = [](const float* a, const float* b) {
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 3; c++)
+                if (fabsf(a[r * 4 + c] - b[r * 4 + c]) > 2e-3f) return false;
+            if (fabsf(a[r * 4 + 3] - b[r * 4 + 3]) > 2e-2f + 1e-3f * fabsf(a[r * 4 + 3])) return false;
+        }
+        return true;
+    };
+    size_t best = 0;
+    uint32_t best_w = 0;
+    for (size_t i = 0; i < votes.size(); i++) {
+        uint32_t w = 0;
+        for (const Vote& v : votes)
+            if (agree(votes[i].d, v.d)) w += v.w;
+        if (w > best_w) { best_w = w; best = i; }
+    }
+    g_cam_support = best_w;
+    // Most of what was recognised, and enough of it.
+    if (best_w * 2 < matched || best_w < 64) {
+        g_cam_split = true;
+        return;
+    }
+    const float* d = votes[best].d;
+    // A rigid move: an orthonormal 3x3 (to a little rounding).
+    for (int r = 0; r < 3; r++) {
+        const float n = d[r * 4] * d[r * 4] + d[r * 4 + 1] * d[r * 4 + 1] + d[r * 4 + 2] * d[r * 4 + 2];
+        if (fabsf(n - 1.0f) > 1e-2f) return;
+    }
+    // Not a cut: under a quarter turn and a short distance.
+    const float tr = d[0] + d[5] + d[10];
+    if (tr < 1.0f + 2.0f * cosf(0.785f)) return;
+    if (d[3] * d[3] + d[7] * d[7] + d[11] * d[11] > 16.0f) return;
+    // A bare majority (under two thirds) can be one thing moving by itself -- a rolling ball --
+    // outvoting a sparse scene, and then it seldom holds from one frame to the next. So it is
+    // taken only if the frame before had a majority for nearly the same move: a camera's move
+    // changes little between frames. Otherwise the frame is shown as the game drew it.
+    bool coherent = false;
+    if (prev_ok) {
+        const float* p = g_cam_prev_delta;
+        // The turn between the two moves' rotations (trace of R_new R_prev^T), and the step
+        // between their translations.
+        float tr2 = 0.0f;
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++) tr2 += d[r * 4 + c] * p[r * 4 + c];
+        const float dx = d[3] - p[3], dy = d[7] - p[7], dz = d[11] - p[11];
+        const float pl = sqrtf(p[3] * p[3] + p[7] * p[7] + p[11] * p[11]);
+        const float lim = 0.05f + 0.5f * pl;
+        coherent = tr2 >= 1.0f + 2.0f * cosf(0.0175f) && dx * dx + dy * dy + dz * dz <= lim * lim;
+    }
+    memcpy(g_cam_prev_delta, d, sizeof(g_cam_prev_delta));
+    g_cam_prev_ok = true;
+    if (best_w * 3 < matched * 2 && !coherent) return;
+    memcpy(g_cam_delta, d, sizeof(g_cam_delta));
+    g_cam_ok = true;
+    g_cam_steady = coherent;
+}
+
+// The vote, and one frame's grace: a frame refused in the middle of a steady move -- the move
+// taken for the frame before carried on the one before that -- for want of any majority takes
+// that move again, once, if about as much of the scene was recognised (a cut recognises little).
+// Shown as the game drew it, such a frame would hold the camera for a frame and then jump two.
+// A frame refused against a majority for some other move is not: that is the move changing.
+static void camera_observe(const Batch& b) {
+    const bool was_ok = g_cam_ok, was_steady = g_cam_steady, was_carried = g_cam_carried;
+    const uint32_t was_matched = g_cam_matched;
+    camera_vote(b);
+    g_cam_carried = false;
+    if (!g_cam_ok && g_cam_split && was_ok && was_steady && !was_carried &&
+        g_cam_matched * 2 >= was_matched && g_cam_matched > 0) {
+        g_cam_ok = true;   // g_cam_delta still holds the frame before's move
+        g_cam_carried = true;
+    }
+}
+
+// A rotation matrix's quaternion (x, y, z, w), from GX's row-major 3x4.
+static void mat_to_quat(const float* m, float q[4]) {
+    const float tr = m[0] + m[5] + m[10];
+    if (tr > 0.0f) {
+        const float s = sqrtf(tr + 1.0f) * 2.0f;
+        q[3] = 0.25f * s; q[0] = (m[9] - m[6]) / s; q[1] = (m[2] - m[8]) / s; q[2] = (m[4] - m[1]) / s;
+    } else if (m[0] > m[5] && m[0] > m[10]) {
+        const float s = sqrtf(1.0f + m[0] - m[5] - m[10]) * 2.0f;
+        q[3] = (m[9] - m[6]) / s; q[0] = 0.25f * s; q[1] = (m[1] + m[4]) / s; q[2] = (m[2] + m[8]) / s;
+    } else if (m[5] > m[10]) {
+        const float s = sqrtf(1.0f + m[5] - m[0] - m[10]) * 2.0f;
+        q[3] = (m[2] - m[8]) / s; q[0] = (m[1] + m[4]) / s; q[1] = 0.25f * s; q[2] = (m[6] + m[9]) / s;
+    } else {
+        const float s = sqrtf(1.0f + m[10] - m[0] - m[5]) * 2.0f;
+        q[3] = (m[4] - m[1]) / s; q[0] = (m[2] + m[8]) / s; q[1] = (m[6] + m[9]) / s; q[2] = 0.25f * s;
+    }
+    const float n = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    for (int i = 0; i < 4; i++) q[i] /= n;
+}
+
+bool render_redraw_camera(float t, float view[16]) {
+    static const float I[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    memcpy(view, I, sizeof(I));
+    if (!g_cam_ok) return false;
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float s = 1.0f - t;   // how far back towards the camera before
+    // Delta = [R | d] takes the earlier view space to the later. In the later one, the earlier
+    // camera stands at d, turned by R; the camera s of the way back stands at s*d, turned by
+    // R^s (the rotation's angle scaled), and a point in the later view space is seen from it at
+    // Q^T (p - s*d).
+    float q[4];
+    mat_to_quat(g_cam_delta, q);
+    if (q[3] < 0.0f) for (float& x : q) x = -x;
+    const float half = acosf(std::min(1.0f, q[3]));
+    const float sn = sinf(half);
+    float qs[4] = {0, 0, 0, 1};
+    if (sn > 1e-7f) {
+        const float h2 = half * s, k = sinf(h2) / sn;
+        qs[0] = q[0] * k; qs[1] = q[1] * k; qs[2] = q[2] * k; qs[3] = cosf(h2);
+    }
+    const float x = qs[0], y = qs[1], z = qs[2], w = qs[3];
+    // Q, row-major.
+    const float Q[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+                        2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+                        2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)};
+    const float c[3] = {s * g_cam_delta[3], s * g_cam_delta[7], s * g_cam_delta[11]};
+    // view = [Q^T | -Q^T c], column-major for GL: element (r, k) at k*4 + r.
+    for (int r = 0; r < 3; r++) {
+        for (int k = 0; k < 3; k++) view[k * 4 + r] = Q[k * 3 + r];
+        view[12 + r] = -(Q[0 * 3 + r] * c[0] + Q[1 * 3 + r] * c[1] + Q[2 * 3 + r] * c[2]);
+    }
+    return true;
+}
+
+bool render_redraw_camera_known() { return g_cam_ok; }
+
+// Before the game's own drawing of a batch, with redraw on: what a redraw of it will need.
+static void redraw_before(const Batch& b) {
+    redraw_target(g_rd_start);
+    redraw_target(g_rd_work);
+    redraw_blit(g_efb_fbo, g_rd_start.fbo);
+    // Copies the batch samples before making them: a snapshot of each as the batch finds it.
+    std::vector<uint32_t> made;
+    g_rd_feedback.clear();
+    std::vector<uint32_t> later;
+    for (const Cmd& c : b.cmds)
+        if (c.type == CmdType::EfbCopy && !c.copy.to_xfb && c.copy.tex_id) later.push_back(c.copy.tex_id);
+    for (const Cmd& c : b.cmds) {
+        if (c.type == CmdType::EfbCopy && !c.copy.to_xfb && c.copy.tex_id) {
+            made.push_back(c.copy.tex_id);
+            continue;
+        }
+        if (c.type != CmdType::Draw) continue;
+        const PixelState& st = b.states[c.state];
+        for (int i = 0; i < 8; i++) {
+            const uint32_t id = st.tex_id[i];
+            if (!id || !st.tex_is_efb[i]) continue;
+            if (std::find(made.begin(), made.end(), id) != made.end()) continue;
+            if (std::find(later.begin(), later.end(), id) == later.end()) continue;
+            if (std::find(g_rd_feedback.begin(), g_rd_feedback.end(), id) != g_rd_feedback.end()) continue;
+            g_rd_feedback.push_back(id);
+        }
+    }
+    if (g_rd_feedback.empty()) return;
+    GLuint rfbo = 0, dfbo = 0;
+    glGenFramebuffers(1, &rfbo);
+    glGenFramebuffers(1, &dfbo);
+    for (uint32_t id : g_rd_feedback) {
+        auto it = g_textures.find(id);
+        if (it == g_textures.end()) continue;
+        RedrawTex& r = g_rd_tex[id];
+        const GlTex& cur = it->second;
+        if (r.has_pre && (r.pre.w != cur.w || r.pre.h != cur.h || r.scale != g_scale)) {
+            glDeleteTextures(1, &r.pre.tex);
+            r.has_pre = false;
+        }
+        if (!r.has_pre) {
+            r.pre = redraw_copy_tex(cur);
+            r.has_pre = true;
+            r.scale = g_scale;
+        }
+        r.pre.grab = cur.grab;
+        r.pre.depth = cur.depth;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, rfbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, cur.tex, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dfbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.pre.tex, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBlitFramebuffer(0, 0, cur.w * g_scale, cur.h * g_scale, 0, 0, cur.w * g_scale, cur.h * g_scale,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+    glDeleteFramebuffers(1, &rfbo);
+    glDeleteFramebuffers(1, &dfbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
+    gl_state_invalidate();
+}
+
+// After it: which states move, the camera's move, and the snapshots of copies the game has
+// let go of dropped.
+static void redraw_after(const Batch& b, bool presented) {
+    g_rd_moved.assign(b.states.size(), 0);
+    for (size_t i = 0; i < b.states.size(); i++) g_rd_moved[i] = redraw_moves(b.states[i]);
+    camera_observe(b);
+    for (auto it = g_rd_tex.begin(); it != g_rd_tex.end();) {
+        if (g_textures.find(it->first) == g_textures.end()) {
+            redraw_tex_free(it->second);
+            it = g_rd_tex.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    g_rd_ready = presented;
+    g_rd_frame = g_present_count;
+    g_rd_count = 0;
+}
+
+bool render_redraw(Batch& b, const float view[16]) {
+    if (!g_redraw_on || !g_rd_ready || !g_rd_start.fbo) return false;
+    // A frame assembled from several display copies (xfb_write) is not redrawn.
+    {
+        const uint32_t vh = vi_display_height();
+        for (const Cmd& c : b.cmds)
+            if (c.type == CmdType::Present && vh && c.copy.dst_h < vh) return false;
+    }
+    const auto t_start = std::chrono::steady_clock::now();
+    redraw_target(g_rd_work);
+    redraw_blit(g_rd_start.fbo, g_rd_work.fbo);
+    // The redraw's EFB stands in for the EFB, which keeps what the game's drawing left.
+    const GLuint efb_fbo = g_efb_fbo, efb_color = g_efb_color, efb_depth = g_efb_depth;
+    g_efb_fbo = g_rd_work.fbo;
+    g_efb_color = g_rd_work.color;
+    g_efb_depth = g_rd_work.depth;
+    // Copies sampled before they are made again are sampled as the batch found them.
+    std::vector<std::pair<uint32_t, GlTex>> saved;
+    std::vector<uint32_t> absent;
+    auto save = [&](uint32_t id) {
+        for (auto& s : saved) if (s.first == id) return;
+        for (uint32_t a : absent) if (a == id) return;
+        auto it = g_textures.find(id);
+        if (it == g_textures.end()) absent.push_back(id);
+        else saved.push_back({id, it->second});
+    };
+    for (uint32_t id : g_rd_feedback) {
+        auto r = g_rd_tex.find(id);
+        if (r == g_rd_tex.end() || !r->second.has_pre) continue;
+        save(id);
+        g_textures[id] = r->second.pre;
+    }
+    memcpy(g_redraw_view, view, sizeof(g_redraw_view));
+    memcpy(g_redraw_turn, view, sizeof(g_redraw_turn));
+    g_redraw_turn[12] = g_redraw_turn[13] = g_redraw_turn[14] = 0.0f;
+    g_redraw_active = true;
+    gl_state_invalidate();
+    view_invalidate();
+    glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
+    glViewport(0, 0, EFB_W * g_scale, EFB_H * g_scale);
+    glBindVertexArray(g_vao);
+    memset(g_zplane, 0, sizeof(g_zplane));
+    uint32_t cur_state = UINT32_MAX;
+    int cur_prim = -1;
+    bool presented = false;
+    uint32_t n_copies = 0, n_moved = 0, n_fixed = 0;
+    for (size_t ci = 0; ci < b.cmds.size(); ci++) {
+        Cmd& c = b.cmds[ci];
+        switch (c.type) {
+        case CmdType::Draw: {
+            if (!g_hide.empty() && ci < g_hide.size() && g_hide[ci]) break;
+            const bool zfreeze = (b.states[c.state].bp[0x00] >> 19) & 1;
+            if (!zfreeze) zfreeze_plane(b, c, g_zplane);
+            if (c.state != cur_state || c.prim != cur_prim) {
+                g_cur_moved = c.state < g_rd_moved.size() ? g_rd_moved[c.state] : 0;
+                apply_state(b.states[c.state], c.prim);
+                cur_state = c.state;
+                cur_prim = c.prim;
+            } else if (zfreeze && g_applied.pr && g_applied.pr->u_zplane >= 0) {
+                glUniform4fv(g_applied.pr->u_zplane, 1, g_zplane);
+            }
+            (g_cur_moved ? n_moved : n_fixed)++;
+            draw_cmd(b, c);
+            break;
+        }
+        case CmdType::EfbCopy: {
+            const EfbCopyCmd& cc = c.copy;
+            if (!cc.to_xfb && cc.tex_id) {
+                // Into the redraw's own texture for this copy.
+                RedrawTex& r = g_rd_tex[cc.tex_id];
+                if (r.has_work && (r.work.w != cc.dst_w || r.work.h != cc.dst_h || r.scale != g_scale)) {
+                    glDeleteTextures(1, &r.work.tex);
+                    r.has_work = false;
+                }
+                if (!r.has_work) {
+                    GlTex like{};
+                    like.w = cc.dst_w; like.h = cc.dst_h; like.levels = 1; like.efb = true;
+                    r.work = redraw_copy_tex(like);
+                    r.has_work = true;
+                    r.scale = g_scale;
+                }
+                save(cc.tex_id);
+                g_textures[cc.tex_id] = r.work;
+                EfbCopyCmd plain = cc;
+                plain.writeback = false;
+                do_efb_copy(plain, false);
+                r.work = g_textures[cc.tex_id];
+                n_copies++;
+            } else {
+                do_efb_copy(cc, false);
+            }
+            glViewport(0, 0, EFB_W * g_scale, EFB_H * g_scale);
+            cur_state = UINT32_MAX;
+            gl_state_invalidate();
+            break;
+        }
+        case CmdType::Present: {
+            presented = true;
+            g_rd_count++;
+            // GCN_REDRAW_DUMP=<dir>: each redraw, beside the game's frames rather than among
+            // them, as redraw_<frame>_<n>.png: the nth redraw after presented frame <frame>.
+            // GCN_DUMP_RANGE limits it as it does the frame dumps.
+            static const char* dump = getenv("GCN_REDRAW_DUMP");
+            static int lo = -1, hi = -1;
+            static bool parsed = false;
+            if (!parsed) {
+                parsed = true;
+                if (dump) plat_make_dirs(dump);
+                if (const char* s = getenv("GCN_DUMP_RANGE")) {
+                    lo = atoi(s);
+                    const char* dash = strchr(s, '-');
+                    hi = dash ? atoi(dash + 1) : lo;
+                }
+            }
+            if (dump && (lo < 0 || ((int)g_rd_frame >= lo && (int)g_rd_frame <= hi))) {
+                const EfbCopyCmd& pc = c.copy;
+                const int w = pc.src_w * g_scale, h = pc.src_h * g_scale;
+                std::vector<uint8_t> px((size_t)w * h * 4), flipped((size_t)w * h * 4);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, g_efb_fbo);
+                glReadPixels(pc.src_x * g_scale, (EFB_H - pc.src_y - pc.src_h) * g_scale, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                for (int y = 0; y < h; y++) {
+                    memcpy(&flipped[(size_t)y * w * 4], &px[(size_t)(h - 1 - y) * w * 4], (size_t)w * 4);
+                    for (int x = 0; x < w; x++) flipped[((size_t)y * w + x) * 4 + 3] = 255;
+                }
+                char path[512];
+                snprintf(path, sizeof(path), "%s/redraw_%05u_%u.png", dump, g_rd_frame, g_rd_count);
+                write_png(path, flipped.data(), w, h);
+            }
+            blit_to_output(c.copy, g_efb_color);
+            glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
+            glViewport(0, 0, EFB_W * g_scale, EFB_H * g_scale);
+            cur_state = UINT32_MAX;
+            gl_state_invalidate();
+            break;
+        }
+        }
+    }
+    g_redraw_active = false;
+    g_cur_moved = 0;
+    for (auto& s : saved) g_textures[s.first] = s.second;
+    for (uint32_t a : absent) g_textures.erase(a);
+    g_efb_fbo = efb_fbo;
+    g_efb_color = efb_color;
+    g_efb_depth = efb_depth;
+    glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
+    glViewport(0, 0, EFB_W * g_scale, EFB_H * g_scale);
+    gl_state_invalidate();
+    view_invalidate();
+    // GCN_REDRAW_LOG=1: each redraw, with the camera's move it was drawn with.
+    static const bool log = getenv("GCN_REDRAW_LOG") != nullptr;
+    if (log) {
+        // at= is when the redraw began, in ms from the first: for measuring the pacing.
+        static const auto t_origin = t_start;
+        // turn= is the angle the camera turned through over the game's frame, in degrees.
+        const float tr = g_cam_ok ? g_cam_delta[0] + g_cam_delta[5] + g_cam_delta[10] : 3.0f;
+        const float turn = acosf(std::clamp((tr - 1.0f) * 0.5f, -1.0f, 1.0f)) * 57.29578f;
+        fprintf(stderr, "[redraw] f%u n%u cam=%d support=%u/%u turn=%.3f view_t=%.4f,%.4f,%.4f moved=%u fixed=%u copies=%u %.2fms at=%.3f\n",
+                g_rd_frame, g_rd_count, g_cam_ok ? (g_cam_carried ? 2 : 1) : 0, g_cam_support, g_cam_matched, turn, view[12], view[13], view[14],
+                n_moved, n_fixed, n_copies, ms_since(t_start), std::chrono::duration<double, std::milli>(t_start - t_origin).count());
+    }
+    return presented;
+}
+
 bool render_execute(Batch& b) {
     frame_observe(b, nullptr);
     panel_hide(b);
-    return execute_batch(b, true);
+    if (!g_redraw_on) return execute_batch(b, true);
+    redraw_before(b);
+    const bool presented = execute_batch(b, true);
+    redraw_after(b, presented);
+    return presented;
 }
 
 void render_set_panel_band(float band) { g_panel_band = band; }

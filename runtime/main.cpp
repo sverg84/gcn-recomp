@@ -345,12 +345,14 @@ int g_every = 1, g_lo = -1, g_hi = -1, g_fixed_w = 0, g_fixed_h = 0;
 GLuint g_fbo, g_tex;
 int g_w, g_h;
 bool g_log;
+bool g_log_each;
 std::vector<double> g_intervals;
 std::chrono::steady_clock::time_point g_last;
 
 void init() {
     g_dir = getenv("GCN_PRESENT_DUMP");
     g_log = getenv("GCN_PRESENT_LOG") != nullptr;
+    g_log_each = g_log && atoi(getenv("GCN_PRESENT_LOG")) >= 2;
     if (!g_dir) return;
     plat_make_dirs(g_dir);
     if (const char* e = getenv("GCN_PRESENT_DUMP_EVERY")) g_every = atoi(e);
@@ -409,6 +411,10 @@ void swapped() {
     const auto now = std::chrono::steady_clock::now();
     if (g_last.time_since_epoch().count()) g_intervals.push_back(std::chrono::duration<double, std::milli>(now - g_last).count());
     g_last = now;
+    if (g_log_each) {
+        static const auto origin = now;
+        fprintf(stderr, "[swap] at=%.3f\n", std::chrono::duration<double, std::milli>(now - origin).count());
+    }
     double total = 0.0;
     for (double d : g_intervals) total += d;
     if (total < 2000.0) return;
@@ -652,6 +658,33 @@ int main(int argc, char** argv) {
     bool running = true;
     uint32_t frames = 0;
     const float theater_stereo_m = getenv("GCN_THEATER_STEREO") ? (float)atof(getenv("GCN_THEATER_STEREO")) : 0.0f;
+    // GCN_REDRAW=1: display-rate redraw (gx::render_redraw). Every display refresh gets a frame: the
+    // game's last one drawn again through a camera interpolated from the frame before it to its own,
+    // `t` of the way through the game's frame interval since it came. With vsync on the display
+    // paces it; with vsync off, GCN_REDRAW_HZ (default 120) does. The flat view only: not with
+    // --eye or GCN_THEATER_STEREO. The game's frames are still drawn, dumped and copied as before.
+    const int redraw_mode = (g_eye_mode || theater_stereo_m > 0.0f || !getenv("GCN_REDRAW")) ? 0 : atoi(getenv("GCN_REDRAW"));
+    const double redraw_hz = getenv("GCN_REDRAW_HZ") ? atof(getenv("GCN_REDRAW_HZ")) : 120.0;
+    if (redraw_mode) {
+        gx::render_set_redraw(true);
+        fprintf(stderr, "[redraw] display-rate redraw on: interpolated camera, %s\n",
+                swap != 0 ? "paced by vsync" : (std::to_string(redraw_hz) + " Hz without vsync").c_str());
+    }
+    // GCN_REDRAW_T=0.5[,1,...]: for analysis, each game frame is redrawn at exactly these points of
+    // its interval, with no pacing, so the redraws (GCN_REDRAW_DUMP) do not depend on the clock.
+    std::vector<float> redraw_fixed_t;
+    if (redraw_mode && getenv("GCN_REDRAW_T")) {
+        for (const char* s = getenv("GCN_REDRAW_T"); *s;) {
+            char* end = nullptr;
+            const float v = strtof(s, &end);
+            if (end == s) break;
+            redraw_fixed_t.push_back(v);
+            s = *end == ',' ? end + 1 : end;
+        }
+    }
+    std::unique_ptr<gx::Batch> redraw_last;
+    auto redraw_arrival = std::chrono::steady_clock::now(), redraw_next = redraw_arrival;
+    bool redraw_game_frame = false;
     auto t0 = std::chrono::steady_clock::now();
     while (running) {
         running = pump_events();
@@ -661,6 +694,86 @@ int main(int argc, char** argv) {
         const int win_w = dw, win_h = dh;
         present_tap::target(dw, dh);
         gx::render_set_window_size(dw, dh);
+        if (redraw_mode && !redraw_fixed_t.empty()) {
+            auto b = gx::take_batch(4);
+            if (!b) continue;
+            if (!gx::render_execute(*b)) continue;
+            for (float t : redraw_fixed_t) {
+                float view[16];
+                gx::render_redraw_camera(t, view);
+                if (!gx::render_redraw(*b, view)) break;
+            }
+            present_tap::presented(win_w, win_h);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            SDL_GL_SwapWindow(win);
+            present_tap::swapped();
+            continue;
+        }
+        if (redraw_mode) {
+            using clk = std::chrono::steady_clock;
+            const double period_ms = redraw_hz > 1.0 ? 1000.0 / redraw_hz : 1000.0 / 120.0;
+            // Once there is a frame to redraw, the loop polls rather than sleeps: a sleep is only as
+            // fine as the system timer, and Windows 11 keeps a hidden or occluded window's timer at
+            // its coarse default whatever the process asks for, which made the slots late.
+            auto b = gx::take_batch(redraw_last ? 0 : 4);
+            // The camera is timed from when the frame was ready, not from when this loop took it:
+            // a swap can hold the loop for a few milliseconds (more when the GPU has clocked
+            // down), and the frame would seem to arrive that much later, unevenly.
+            const auto ready = b && b->ready_ns
+                ? clk::time_point(std::chrono::duration_cast<clk::duration>(std::chrono::nanoseconds(b->ready_ns)))
+                : clk::now();
+            if (b && gx::render_execute(*b)) {
+                redraw_last = std::move(b);
+                redraw_arrival = ready;
+                redraw_game_frame = true;
+            }
+            if (!redraw_last) continue;
+            if (swap == 0 && clk::now() < redraw_next) {
+                // Paced here: poll for the game's next frame until the slot.
+                std::this_thread::yield();
+                continue;
+            }
+            const auto now = clk::now();
+            const float t = (float)(std::chrono::duration<double, std::milli>(now - redraw_arrival).count() / (1000.0 / 59.94));
+            float view[16];
+            gx::render_redraw_camera(t, view);
+            // A frame it cannot redraw is shown as the game drew it (render_execute put it on the
+            // output already), once.
+            const bool game_frame = redraw_game_frame;
+            redraw_game_frame = false;
+            if (!gx::render_redraw(*redraw_last, view) && !game_frame) {
+                SDL_Delay(1);
+                continue;
+            }
+            static const bool pace_log = getenv("GCN_REDRAW_LOG") != nullptr;
+            if (pace_log)
+                fprintf(stderr, "[redraw-pace] t=%.3f game_frame=%d late=%.3f\n", t, (int)game_frame,
+                        std::chrono::duration<double, std::milli>(now - redraw_next).count());
+            present_tap::presented(win_w, win_h);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            if (record::active()) {
+                int rw, rh;
+                SDL_GL_GetDrawableSize(win, &rw, &rh);
+                record::frame(0, rw, rh);
+            }
+            SDL_GL_SwapWindow(win);
+            present_tap::swapped();
+            if (swap == 0) {
+                const auto step = std::chrono::duration_cast<clk::duration>(std::chrono::duration<double, std::milli>(period_ms));
+                redraw_next += step;
+                if (redraw_next < now) redraw_next = now + step;
+            }
+            frames++;
+            const double secs = std::chrono::duration<double>(clk::now() - t0).count();
+            if (secs >= 2.0) {
+                char title[128];
+                snprintf(title, sizeof(title), GCN_APP_LABEL " - %.1f fps", frames / secs);
+                SDL_SetWindowTitle(win, title);
+                frames = 0;
+                t0 = clk::now();
+            }
+            continue;
+        }
         auto b = gx::take_batch(4);
         if (!b) continue;
         // GCN_STEREOLOG=1: what the game's stereo hook (vr_game.h) would have a headset

@@ -603,6 +603,71 @@ stretches. Even at 120 Hz only about half the game frames were held for exactly 
 frames, since the guest is paced by its own clock, not by the display's; pacing the guest
 on the display's frame timing is what would make the cadence even.
 
+## Display-rate redraw
+
+A display faster than the field rate (120 or 144 Hz) can be given a frame at each of its
+refreshes without the game drawing any more of them: the last batch is drawn again with the
+camera moved (`render_set_redraw`, `GCN_REDRAW=1` on the desktop frontend; off by default). Only
+the camera moves. Whatever moves on its own -- a creature, a shot, a particle -- stays where the
+game put it until the game's next frame, so it still steps at the field rate.
+
+**What the game sees is untouched.** `render_execute` draws each batch as it always has: its
+copies, its write-backs, its frame dump. A redraw then draws the same batch again, into targets
+of its own:
+
+- its own EFB, started from a snapshot of the EFB as the batch found it (a frame on the console
+  starts from what the last display copy left, which may keep alpha);
+- its own texture for every copy the batch makes, so that a copy the next batch samples before
+  making it again is still the one the game's own drawing made;
+- for a copy the batch samples before making it (a feedback effect), a snapshot of the texture as
+  the batch found it, sampled until the redraw has made its own;
+- no write-backs, and nothing counted: the presented-frame count and the frame dumps are the
+  game's frames alone.
+
+**The camera, without knowing the game.** Vertices reach the renderer in view space, each draw
+with its position matrix (`Batch::mtxs`). A model drawn under V*M in one batch and V'*M in the
+next says the camera moved by V'*V^-1, whatever its own M. Each draw recognised in both batches
+(by its textures' content hashes, its primitive and its index count) votes for its move, weighted
+by its index count, and the move most of what was recognised agrees on is the camera's
+(`render_redraw_camera`). A model that moves on its own votes for a move of its own, which loses.
+No agreement -- a cut, a new room, nothing recognised in both, a turn of a quarter or more -- is
+no move: the redraw is then the game's own frame again. A bare majority (under two thirds) is
+taken only if the frame before also had a majority for nearly the same move (within a degree of
+turn and half of its step): one big thing moving by itself in a sparse scene -- a rolling ball
+-- can win a bare majority with a move no camera made, but seldom two frames running. A frame
+refused in the middle of a steady move (the move taken for the frame before carried on the one
+before that) for want of any majority, with about as much of the scene recognised as before,
+takes the frame before's move again, once: shown as the game drew it, it would hold the camera
+for a frame and then jump two. A frame refused against a majority for another move is not
+carried: that is the move changing. The camera between the two is interpolated: its position along the line, its turn by the
+rotation's angle.
+
+**What moves.** A draw moves with the camera unless it is orthographic, placed in view space by
+the game (`PixelState::view_space`), in a depth band the game says stays with the camera
+(`render_set_redraw_fixed_band`: a weapon or a visor drawn in a near band of its own), or named
+by the game's filter (`render_set_redraw_filter`, told what an eye filter is told). A moved draw
+goes through the game's projection times the move, as one of a stereo pair goes through a
+sheared one. A draw in a background band (`render_set_redraw_background_band`: a sky modelled a
+short way about the camera and kept behind everything by its band) takes the move's turn alone,
+as the eyes draw such a sky at infinity; it does not vote for the camera's move either.
+
+**Pacing.** With vsync on, the display paces the frames: after each swap the frontend takes a
+batch if one has come, and draws the redraw for the next refresh. With vsync off,
+`GCN_REDRAW_HZ` (default 120) sets the rate, and between slots the frontend polls for the next
+batch instead of sleeping: on Windows 11 a hidden or occluded window's sleeps stay at the coarse
+default timer whatever the process asks, which made slots late (and costs a core while it
+waits). The camera is `t` of the way from the batch before
+to the last one, `t` the time since the last one was handed over (`Batch::ready_ns`, stamped by
+`submit_batch`) over the field interval, so the last batch's own camera is reached a field after
+it came: interpolation costs up to a field of latency. The stamp is the hand-over rather than
+when the frontend took the batch, because a swap can hold the frontend for a few milliseconds
+(longer when the GPU has clocked down for a light load), which made the camera's steps uneven. A frame assembled from several display copies (`xfb_write`) is not redrawn.
+
+**Known limits.** The texture coordinates the transform stage generated from positions (a
+reflection, a projected texture) and fog's depth are the game camera's; a marker the game
+projects onto its 2D picture itself (orthographic, so it stays) lags what it marks by the
+camera's move.
+
 ## Texture lifetimes and EFB copies
 
 **Who decides a texture is dead.** The front end decodes a texture when the game first

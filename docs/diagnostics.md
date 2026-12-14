@@ -116,6 +116,24 @@ the window's, to see a filter at a display size the window does not have. The fr
 their mean, the shortest and longest, and how many ran past one and a half fields. That is the
 measure for comparing swap intervals (`FrontendConfig::swap_interval`): with vsync off a swap
 follows each frame as soon as it is drawn; with it on, at the display's refresh.
+`GCN_PRESENT_LOG=2` also prints a `[swap] at=` line for every swap, in ms from the first, for
+working out the intervals' spread.
+
+`GCN_REDRAW=1` turns on the display-rate redraw (graphics.md, "Display-rate redraw"): a frame at
+every display refresh, the last game frame drawn again through an interpolated camera.
+`GCN_REDRAW_HZ=N` is its rate with vsync off (default 120). The frame dumps stay the game's own
+frames; `GCN_REDRAW_DUMP=DIR` writes the redraws beside them, `redraw_<frame>_<n>.png` for the nth
+redraw after presented frame `<frame>`, within `GCN_DUMP_RANGE`. `GCN_REDRAW_LOG=1` prints a line
+per redraw: whether the camera's move was found (`cam=1`, or `cam=2` for the frame before's
+carried over a refused frame), how much of what was recognised in both
+batches agreed on it, the angle the camera turned through over the game's frame (`turn=`, in
+degrees), the view's translation, the draws moved and kept, the copies made again, the time
+taken and when it began (`at=`, in ms from the first). With it the frontend prints a
+`[redraw-pace]` line per paced swap: the `t` it drew at and how late it was for its slot.
+`GCN_REDRAW_T=0.5,1` is for looking at the redraws rather than at their pacing: every game frame
+is redrawn at exactly those points of its interval (0 is the frame before's camera, 1 the
+frame's own), unpaced, so the dumps are the same on every run. At `1` the redraw should match
+the game's frame exactly, which checks the redraw's isolation.
 
 ## The frontend's options
 

@@ -56,6 +56,8 @@ static std::deque<std::unique_ptr<Batch>> g_queue;
 static constexpr size_t kMaxQueuedBatches = 1;
 
 void submit_batch(std::unique_ptr<Batch> b) {
+    b->ready_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch()).count();
     std::unique_lock<std::mutex> lk(g_q_mutex);
     StallTimer stall(Stall::RenderFull);
     // Wait for room, which throttles the guest to the renderer's rate. The timeout is

@@ -205,6 +205,36 @@ bool render_execute_stereo_pair(Batch& b, unsigned fbo_l, unsigned fbo_r, float 
 // as a film's subtitles are; a draw with no band at all (a zero-width z range) is not
 // affected. 0, the default, pins nothing.
 void render_set_panel_band(float band);
+
+// Display-rate redraw: frames between the game's, each drawn from the last batch with the
+// camera moved, for a display faster than the game (docs/graphics.md, "Display-rate redraw").
+// Off by default. With it on, render_execute draws a batch as before -- its copies, its
+// write-backs and its frame dump are the game's own -- and also keeps what a redraw of it needs.
+// render_redraw then draws it again, into targets of its own, through `view`: a rigid move of
+// the view space the vertices arrived in, applied to every draw that moves with the camera, and
+// puts the result on the output. Nothing a redraw does reaches the guest, the EFB or the copies
+// the next batch samples. It returns false where it drew nothing: no batch yet, the last one
+// presented nothing, or its frame was assembled from several display copies.
+void render_set_redraw(bool on);
+bool render_redraw_on();
+bool render_redraw(Batch& b, const float view[16]);
+// The camera between the batch before the last and the last, `t` of the way from the one to
+// the other (1 is the last batch's own camera), as the `view` render_redraw takes. It is found
+// from the draws themselves: a model drawn in both batches under matrices V*M and V'*M says the
+// camera moved by V'*V^-1, and the move most of what moves with the camera agrees on is taken.
+// False, with the identity, where there is none (a cut, nothing recognised in both).
+bool render_redraw_camera(float t, float view[16]);
+bool render_redraw_camera_known();
+// What stays with the camera in a redraw besides orthographic draws and those the game placed
+// in view space: draws whose viewport depth band ends at or before `band` (a weapon or a visor
+// a game keeps in a near band of its own), and those a game's filter names (true: stays). The
+// filter is told what an eye filter is (EyeDrawFacts) but for the orthographic clip box.
+void render_set_redraw_fixed_band(float band);
+// Draws whose band starts at or after `from` are a background at infinity (a sky modelled a short
+// way about the camera): they turn with the camera and do not move with it. 0, the default, is none.
+void render_set_redraw_background_band(float from);
+using RedrawFilter = bool (*)(const PixelState& st, const EyeDrawFacts& facts);
+void render_set_redraw_filter(RedrawFilter filter);
 extern bool g_cull_swap;
 extern const char* g_dump_dir;
 extern int g_dump_every;

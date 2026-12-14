@@ -240,6 +240,10 @@ struct Batch {
     // quaternion (x, y, z, w)
     // in the eyes' frame (x right, y up, z back). The eyes undo it -- see set_view_turn.
     float view_turn[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    // When the batch was handed to the queue (submit_batch), in steady_clock nanoseconds: when
+    // the frame was ready, whenever the render thread gets to it. The display-rate redraw
+    // times its camera from it (docs/graphics.md).
+    int64_t ready_ns = 0;
 
     // A race frame's batch is eight megabytes or so, and a fresh one grew into that
     // from nothing every frame -- reallocating and copying the vertex array a dozen
