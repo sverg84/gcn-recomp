@@ -60,10 +60,18 @@ void submit_batch(std::unique_ptr<Batch> b) {
     StallTimer stall(Stall::RenderFull);
     // Wait for room, which throttles the guest to the renderer's rate. The timeout is
     // only a safety valve: if nothing is consuming at all (no window, a stalled render
-    // thread) the guest must not block forever, so drop the oldest frame instead.
+    // thread) the guest must not block forever, so drop the oldest frame instead. The drop
+    // is logged: a frame that never reached the screen (or a frame dump, or the copies it
+    // held) is otherwise invisible.
     if (!g_q_cv.wait_for(lk, std::chrono::seconds(2),
                          [] { return g_queue.size() < kMaxQueuedBatches; })) {
-        if (!g_queue.empty()) g_queue.pop_front();
+        if (!g_queue.empty()) {
+            g_queue.pop_front();
+            static uint32_t dropped = 0;
+            ++dropped;
+            fprintf(stderr, "[render] queue full for 2 s; dropped the oldest frame (frame %u submitted, %u dropped)\n",
+                    g_frames_submitted.load(), dropped);
+        }
     }
     g_queue.push_back(std::move(b));
     g_q_cv.notify_all();

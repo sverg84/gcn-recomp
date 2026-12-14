@@ -82,14 +82,20 @@ static void ram_dump_frame(uint32_t frame) {
     }();
     if (at.empty() || std::find(at.begin(), at.end(), frame) == at.end()) return;
     const char* dir = getenv("GCN_RAM_DUMP_DIR");
+    if (dir && *dir) plat_make_dirs(dir);
     char path[1024];
-    snprintf(path, sizeof path, "%s/ram_%05u.bin", dir ? dir : ".", frame);
+    snprintf(path, sizeof path, "%s/ram_%05u.bin", dir && *dir ? dir : ".", frame);
+    bool ok = false;
     if (FILE* f = fopen(path, "wb")) {
-        fwrite(g_mem, 1, RAM_SIZE, f);
-        fclose(f);
-        // The presented frame too, which is what the frame dumps are numbered by.
-        fprintf(stderr, "[ram] frame %u (presented %u) written to %s\n", frame, gx::present_count(), path);
+        ok = fwrite(g_mem, 1, RAM_SIZE, f) == RAM_SIZE;
+        ok = fclose(f) == 0 && ok;
     }
+    // The presented frame too, which is what the frame dumps are numbered by.
+    if (ok)
+        fprintf(stderr, "[ram] frame %u (presented %u) written to %s\n", frame, gx::present_count(), path);
+    else
+        fprintf(stderr, "[ram] frame %u (presented %u) not written: could not write %s\n", frame,
+                gx::present_count(), path);
 }
 
 // ---------------------------------------------------------------------------

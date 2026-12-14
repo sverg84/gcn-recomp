@@ -279,6 +279,13 @@ stalls is its own work, which is what tells the stage that sets the pace from th
 waiting on it. `GCN_GX_TOKEN_EAGER=1` makes the guest wait for the front end at every
 token, as it once did.
 
+The renderer's queue holds one frame. When it stays full for 2 s (no window, or a render
+thread that has stopped), the oldest frame is dropped so the guest does not block for
+ever, and that is always logged: `[render] queue full for 2 s; dropped the oldest frame`,
+with the submitted frame and the count dropped so far. A dropped frame is never presented
+or dumped, and its EFB copies are not drawn, so a run that shows the line can differ from
+one that does not.
+
 Which stage sets the pace is easy to misread. In an unpaced harness run the guest does not
 wait at the end of a frame (`kFeMaxFrames` applies in real time only), so it runs ahead and
 its stalls read zero, and a profile's share per thread (CPU time, sampled) tells how busy
@@ -513,8 +520,10 @@ so the variants never mix with the real ones).
 - `GCN_RAM_DUMP_AT=<frame>,...` writes the guest RAM at the end of each of those submitted
   frames (the count `GCN_INPUT` keys on) to `GCN_RAM_DUMP_DIR` as `ram_<frame>.bin`, from
   the guest thread; for finding a game's variables by comparing its memory over a scripted
-  run. The log line names the presented frame it was taken at too, the number the frame
-  dumps carry, so a dump can be matched to what was on screen. The dump is physical RAM: a
+  run. The folder is created if it is missing, and a dump that cannot be written says so
+  (`[ram] frame N ... not written`) rather than being skipped without a word. The log line
+  names the presented frame it was taken at too, the number the frame dumps carry, so a
+  dump can be matched to what was on screen. The dump is physical RAM: a
   game that maps memory through its page tables has its paged variables wherever their
   pages happen to be, and its page table (in the dump too) says which virtual page each is.
 - `GCN_TOKLOG=1` prints every PE token as it is signalled, and every draw-done (finish)
